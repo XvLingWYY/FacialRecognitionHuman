@@ -43,6 +43,7 @@ fun CameraPreview(
     metrics: MetricsCollector,
     mirrorEnabled: Boolean,
     liveThreshold: () -> Float,
+    bufferReuse: () -> Boolean,
     processorProvider: () -> FrameProcessor?,
     templates: () -> List<FaceTemplate>,
     inferenceThreads: Int = 2,
@@ -64,6 +65,7 @@ fun CameraPreview(
     val templatesState = rememberUpdatedState(templates)
     val processorState = rememberUpdatedState(processorProvider)
     val liveThresholdState = rememberUpdatedState(liveThreshold)
+    val bufferReuseState = rememberUpdatedState(bufferReuse)
 
     // 线程数参与 key：改线程数会重建相机绑定，这是"配置切换"的正确语义
     DisposableEffect(activity, inferenceThreads) {
@@ -103,6 +105,7 @@ fun CameraPreview(
                     metrics = metrics,
                     mirror = { mirrorState.value },
                     liveThreshold = { liveThresholdState.value() },
+                    bufferReuse = { bufferReuseState.value() },
                     templates = templatesState.value,
                     onResult = { frame -> frameCallback.value(frame) },
                 )

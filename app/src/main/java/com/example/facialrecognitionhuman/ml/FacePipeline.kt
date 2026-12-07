@@ -53,6 +53,13 @@ class FacePipeline(
         liveness.realClassIndex = index
     }
 
+    /** 检测输入边长 640 / 320，运行时切换用于分辨率对照实验。 */
+    val detectorInputSize: Int get() = detector.inputSize
+
+    fun setDetectorInputSize(size: Int) {
+        if (size > 0) detector.inputSize = size
+    }
+
     private val lock = Any()
 
     /** 最近一次推理的对齐图，注册时直接用，不重新抓帧。 */

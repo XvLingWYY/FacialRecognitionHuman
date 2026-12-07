@@ -157,6 +157,7 @@ fun RealtimePage(
                     metrics = state.metrics,
                     mirrorEnabled = state.mirrorEnabled,
                     liveThreshold = { state.liveThreshold },
+                    bufferReuse = { state.bufferReuse },
                     processorProvider = state.processorProvider,
                     templates = state.templatesProvider,
                     inferenceThreads = state.inferenceThreads,

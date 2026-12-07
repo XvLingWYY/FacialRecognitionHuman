@@ -45,32 +45,56 @@ class ScrfdDetector(modelPath: String) : AutoCloseable {
     /** 模型输出的 key 与顺序：ORT 保证顺序与模型定义一致。 */
     private val outputNames: List<String> = session.outputNames.toList()
 
-    private val inputSize = 640
+    /**
+     * 检测输入边长。运行时可在 640 / 320 之间切换，用于「输入分辨率」对照实验：
+     * 320 的算力约为 640 的 1/4，代价是小脸召回下降。
+     * 模型输入是动态维度 [1,3,?,?]，同一个 session 两种尺寸都能跑。
+     */
+    @Volatile
+    var inputSize: Int = 640
+
     private val strides = intArrayOf(8, 16, 32)
     private val scoreThreshold = 0.5f
     private val nmsThreshold = 0.4f
 
-    private val inputBuffer = FloatBuffer.allocate(1 * 3 * inputSize * inputSize)
-    private val letterboxed: Bitmap by lazy {
-        Bitmap.createBitmap(inputSize, inputSize, Bitmap.Config.ARGB_8888)
-    }
+    /** 缓冲按最大边长分配，切到 320 时只用前半段，避免每帧重新分配。 */
+    private val maxSize = 640
+    private val inputBuffer = FloatBuffer.allocate(3 * maxSize * maxSize)
     private val canvasPaint = Paint(Paint.FILTER_BITMAP_FLAG)
 
-    private val pixels = IntArray(inputSize * inputSize)
+    private val pixels = IntArray(maxSize * maxSize)
+
+    /** letterbox 画布随 inputSize 重建；只在切换瞬间发生，不是每帧。 */
+    private var letterboxed: Bitmap? = null
+    private var letterboxedSize = 0
+
+    @Synchronized
+    private fun canvasFor(size: Int): Bitmap {
+        val current = letterboxed
+        if (current != null && letterboxedSize == size) return current
+        val created = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        letterboxed = created
+        letterboxedSize = size
+        return created
+    }
 
     fun detect(rotated: Bitmap): List<Detection> {
         val srcW = rotated.width
         val srcH = rotated.height
         if (srcW <= 0 || srcH <= 0) return emptyList()
 
+        // 快照一次，避免中途被别的线程切换尺寸导致前后不一致
+        val size = inputSize
+
         // ---- letterbox ----
-        val scale = min(inputSize.toFloat() / srcW, inputSize.toFloat() / srcH)
+        val scale = min(size.toFloat() / srcW, size.toFloat() / srcH)
         val drawW = (srcW * scale).toInt().coerceAtLeast(1)
         val drawH = (srcH * scale).toInt().coerceAtLeast(1)
-        val padX = (inputSize - drawW) / 2f
-        val padY = (inputSize - drawH) / 2f
+        val padX = (size - drawW) / 2f
+        val padY = (size - drawH) / 2f
 
-        val canvas = Canvas(letterboxed)
+        val letterboxBitmap = canvasFor(size)
+        val canvas = Canvas(letterboxBitmap)
         canvas.drawColor(0xFF000000.toInt())
         canvas.drawBitmap(
             rotated,
@@ -80,9 +104,9 @@ class ScrfdDetector(modelPath: String) : AutoCloseable {
         )
 
         // ---- NCHW ----
-        letterboxed.getPixels(pixels, 0, inputSize, 0, 0, inputSize, inputSize)
+        letterboxBitmap.getPixels(pixels, 0, size, 0, 0, size, size)
         inputBuffer.rewind()
-        val plane = inputSize * inputSize
+        val plane = size * size
         for (c in 0..2) {
             val shift = when (c) { 0 -> 16; 1 -> 8; else -> 0 }
             val base = c * plane
@@ -92,10 +116,15 @@ class ScrfdDetector(modelPath: String) : AutoCloseable {
             }
         }
 
+        // 缓冲是 640 预分配的，切到 320 时用 limit 截出前 3*plane 个元素
+        val view = inputBuffer.duplicate().apply {
+            position(0)
+            limit(3 * plane)
+        }
         val tensor = OnnxTensor.createTensor(
             env,
-            inputBuffer,
-            longArrayOf(1, 3, inputSize.toLong(), inputSize.toLong()),
+            view,
+            longArrayOf(1, 3, size.toLong(), size.toLong()),
         )
 
         val raw = ArrayList<Detection>()
@@ -111,7 +140,7 @@ class ScrfdDetector(modelPath: String) : AutoCloseable {
                     val shape = out.info.shape
                     val count = shape[0].toInt()
                     val width = shape[1].toInt()
-                    val stride = anchorsToStride(count) ?: continue
+                    val stride = anchorsToStride(count, size) ?: continue
                     val fb = out.floatBuffer
                     val arr = FloatArray(count * width)
                     fb.get(arr)
@@ -142,8 +171,8 @@ class ScrfdDetector(modelPath: String) : AutoCloseable {
                         applySigmoid = mx > 1.0001f || mn < -0.0001f
                     }
 
-                    val fw = inputSize / stride
-                    val fh = inputSize / stride
+                    val fw = size / stride
+                    val fh = size / stride
                     val perCell = if (fw * fh == 0) 1 else s.size / (fw * fh)
 
                     for (idx in s.indices) {
@@ -198,9 +227,9 @@ class ScrfdDetector(modelPath: String) : AutoCloseable {
     }
 
     /** 只有输入 640 时这个映射才成立；anchors 数 = (640/stride)^2 * 2。 */
-    private fun anchorsToStride(anchors: Int): Int? {
+    private fun anchorsToStride(anchors: Int, size: Int): Int? {
         for (stride in strides) {
-            val cells = inputSize / stride
+            val cells = size / stride
             if (cells * cells * 2 == anchors) return stride
         }
         return null
@@ -237,6 +266,6 @@ class ScrfdDetector(modelPath: String) : AutoCloseable {
 
     override fun close() {
         runCatching { session.close() }
-        letterboxed.recycle()
+        letterboxed?.recycle()
     }
 }

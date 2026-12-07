@@ -39,6 +39,14 @@ class FaceAnalyzer(
     private val liveThreshold: () -> Float,
     private val templates: () -> List<FaceTemplate>,
     private val onResult: (FrameResult) -> Unit,
+    /**
+     * 系统侧优化开关：像素缓冲是否复用（由上层传入，运行时可切）。
+     *
+     * 关闭时每帧新建 IntArray(w*h)（1.2MB）+ ByteArray(w*h*4)（4.7MB），
+     * 高帧率下每秒产生数百 MB 垃圾，GC 会把丢帧率顶上去。
+     * 开启后从池里借还，稳态下不再分配。
+     */
+    private val bufferReuse: () -> Boolean,
 ) : ImageAnalysis.Analyzer {
 
     private val tracker = BoxTracker()
@@ -46,6 +54,34 @@ class FaceAnalyzer(
 
     @Volatile
     private var sequence = 0L
+
+    private val pixelPool = ArrayDeque<IntArray>()
+    private val bytePool = ArrayDeque<ByteArray>()
+    private val poolLock = Any()
+
+    private fun acquireInts(size: Int): IntArray = synchronized(poolLock) {
+        while (pixelPool.isNotEmpty()) {
+            val arr = pixelPool.removeLast()
+            if (arr.size == size) return arr
+        }
+        IntArray(size)
+    }
+
+    private fun releaseInts(arr: IntArray) {
+        synchronized(poolLock) { if (pixelPool.size < 4) pixelPool.addLast(arr) }
+    }
+
+    private fun acquireBytes(size: Int): ByteArray = synchronized(poolLock) {
+        while (bytePool.isNotEmpty()) {
+            val arr = bytePool.removeLast()
+            if (arr.size == size) return arr
+        }
+        ByteArray(size)
+    }
+
+    private fun releaseBytes(arr: ByteArray) {
+        synchronized(poolLock) { if (bytePool.size < 4) bytePool.addLast(arr) }
+    }
 
     override fun analyze(image: ImageProxy) {
         val arriveNanos = System.nanoTime()
@@ -61,15 +97,24 @@ class FaceAnalyzer(
         val height = image.height
         val rotation = image.imageInfo.rotationDegrees
 
-        val pixels = try {
-            copyRgbaToPixels(image, width, height)
+        val reuse = bufferReuse()
+        val count = width * height
+        val pixels = if (reuse) acquireInts(count) else IntArray(count)
+        val bytes = if (reuse) acquireBytes(count * 4) else ByteArray(count * 4)
+
+        val copied = try {
+            copyRgbaToPixels(image, width, height, pixels, bytes)
+            true
         } catch (t: Throwable) {
-            null
+            false
         } finally {
             image.close()
+            // ByteArray 只在拷贝阶段用，出了这段就能还
+            if (reuse) releaseBytes(bytes)
         }
 
-        if (pixels == null) {
+        if (!copied) {
+            if (reuse) releaseInts(pixels)
             permits.release()
             return
         }
@@ -82,10 +127,12 @@ class FaceAnalyzer(
                 } catch (t: Throwable) {
                     // 异常路径也要放许可，否则一次崩溃就锁死整条管线
                 } finally {
+                    if (reuse) releaseInts(pixels)
                     permits.release()
                 }
             }
         } catch (t: Throwable) {
+            if (reuse) releaseInts(pixels)
             permits.release()
         }
     }
@@ -188,16 +235,20 @@ class FaceAnalyzer(
      * RGBA_8888 -> ARGB int 数组。
      * 摄像头 plane 的 rowStride 常大于 width*4，必须按行拷，不能整块 get。
      */
-    private fun copyRgbaToPixels(image: ImageProxy, width: Int, height: Int): IntArray {
+    private fun copyRgbaToPixels(
+        image: ImageProxy,
+        width: Int,
+        height: Int,
+        out: IntArray,
+        bytes: ByteArray,
+    ) {
         val plane = image.planes[0]
         val buffer = plane.buffer
         val rowStride = plane.rowStride
-        val out = IntArray(width * height)
 
         if (rowStride == width * 4) {
-            val bytes = ByteArray(width * height * 4)
             buffer.rewind()
-            buffer.get(bytes)
+            buffer.get(bytes, 0, width * height * 4)
             for (i in 0 until width * height) {
                 val p = i * 4
                 out[i] = ((bytes[p + 3].toInt() and 0xFF) shl 24) or
@@ -221,6 +272,5 @@ class FaceAnalyzer(
                 }
             }
         }
-        return out
     }
 }

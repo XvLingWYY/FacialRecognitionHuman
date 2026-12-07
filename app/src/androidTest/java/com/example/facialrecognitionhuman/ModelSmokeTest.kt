@@ -116,6 +116,36 @@ class ModelSmokeTest {
         pipeline.close()
     }
 
+    @Test
+    fun detectorWorksAtBothInputSizes() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val detector = com.example.facialrecognitionhuman.ml.ScrfdDetector(
+            ModelAssets.ensureFile(ctx, ModelAssets.SCRFD)
+        )
+        val bmp = loadFace()
+
+        // 预热，避免首次调用包含图优化开销
+        detector.inputSize = 640
+        detector.detect(bmp)
+
+        detector.inputSize = 640
+        val t0 = System.nanoTime()
+        val at640 = detector.detect(bmp)
+        val ms640 = (System.nanoTime() - t0) / 1_000_000
+
+        detector.inputSize = 320
+        val t1 = System.nanoTime()
+        val at320 = detector.detect(bmp)
+        val ms320 = (System.nanoTime() - t1) / 1_000_000
+
+        Log.i(TAG, "inputSize 640: faces=${at640.size} ${ms640}ms | 320: faces=${at320.size} ${ms320}ms")
+        detector.close()
+
+        assertTrue("640 应检测到人脸", at640.isNotEmpty())
+        // 320 的 anchors 数是 640 的 1/4，解码与 anchor 推导走的是不同分支
+        assertTrue("320 应检测到人脸（anchor 推导是否随尺寸变化）", at320.isNotEmpty())
+    }
+
     companion object {
         private const val TAG = "ModelSmokeTest"
     }

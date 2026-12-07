@@ -179,6 +179,37 @@ fun DebugSheet(
                 )
             }
 
+            SectionTitle("扩展优化（选做三）")
+            Text(
+                "模型侧：检测输入分辨率；系统侧：像素缓冲复用。各自独立开关，便于优化前后对照。",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                listOf(640, 320).forEach { size ->
+                    FilterChip(
+                        selected = state.detectInputSize == size,
+                        onClick = { state.updateDetectInputSize(size) },
+                        label = { Text("检测 $size", fontSize = 12.sp) },
+                    )
+                }
+                Text(
+                    "当前 ${state.detectInputSize}",
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            SwitchRow(
+                label = "像素缓冲复用（关闭 = 每帧新建约 6MB）",
+                checked = state.bufferReuse,
+                onChange = { state.updateBufferReuse(it) },
+            )
+
             SectionTitle("实验开关")
             SwitchRow(
                 label = "双进程模式（推理在 :inference）",

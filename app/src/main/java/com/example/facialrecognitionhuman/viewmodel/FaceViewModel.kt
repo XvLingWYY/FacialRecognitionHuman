@@ -89,6 +89,23 @@ class FaceViewModel(application: Application) : AndroidViewModel(application) {
     /** 前摄预览是镜像的，检测框必须跟着翻 x。固定开启，不作为可选项。 */
     val mirrorEnabled: Boolean = true
 
+    /** 模型侧优化：检测输入边长 640 / 320。 */
+    var detectInputSize by mutableStateOf(640)
+        private set
+
+    /** 系统侧优化：像素缓冲复用。 */
+    var bufferReuse by mutableStateOf(true)
+        private set
+
+    fun updateDetectInputSize(size: Int) {
+        detectInputSize = size
+        pipeline?.setDetectorInputSize(size)
+    }
+
+    fun updateBufferReuse(enabled: Boolean) {
+        bufferReuse = enabled
+    }
+
     var inferenceThreads by mutableStateOf(2)
         private set
 
