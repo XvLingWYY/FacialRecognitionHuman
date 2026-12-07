@@ -86,8 +86,8 @@ class FaceViewModel(application: Application) : AndroidViewModel(application) {
 
     val templatesProvider: () -> List<FaceTemplate> = { repository.templates.value }
 
-    var mirrorEnabled by mutableStateOf(true)
-        private set
+    /** 前摄预览是镜像的，检测框必须跟着翻 x。固定开启，不作为可选项。 */
+    val mirrorEnabled: Boolean = true
 
     var inferenceThreads by mutableStateOf(2)
         private set
@@ -162,10 +162,6 @@ class FaceViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onFrame(result: FrameResult) {
         _frame.value = result
-    }
-
-    fun setMirror(enabled: Boolean) {
-        mirrorEnabled = enabled
     }
 
     fun changeInferenceThreads(count: Int) {

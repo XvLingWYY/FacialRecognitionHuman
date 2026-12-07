@@ -188,11 +188,6 @@ fun DebugSheet(
                 },
             )
             SwitchRow(
-                label = "预览坐标镜像（前摄必须开）",
-                checked = state.mirrorEnabled,
-                onChange = { state.setMirror(it) },
-            )
-            SwitchRow(
                 label = "限流：有界 ${state.permits.limit} 帧 / 关闭限流",
                 checked = state.permits.limit <= 4,
                 onChange = { on ->
