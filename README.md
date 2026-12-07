@@ -69,6 +69,18 @@ export JAVA_HOME="D:/Program Files/Android/Android Studio/jbr"
 | 资源指标 | 抽屉「资源」：Java 堆、进程 PSS、本线程累计 CPU |
 | 知情同意 | 实时页注册区下方固定提示：特征仅存本机、只录本人或已授权人脸 |
 
+## 架构
+
+| 层 | 实现 |
+|---|---|
+| UI | Compose + `Scaffold` + `NavigationBar` + **`NavHost`**（navigation-compose），两个 destination：`realtime` / `gallery` |
+| 状态 | `FaceViewModel`（AndroidViewModel）：持 `mutableStateOf` 与 `StateFlow`，加载模型、驱动状态；旋转不重建 session |
+| 数据 | `FaceRepository` + **DataStore**（Preferences，整表 JSON 序列化到单个 key），非 Room |
+| 相机/推理 | `camera/` 与 `ml/` 不属于 MVVM 三层，由 ViewModel 持有 pipeline、CameraPreview 绑定生命周期 |
+
+底部 tab 用 `popUpTo(startDestination) { saveState = true }` + `launchSingleTop` + `restoreState`，
+既不会把两页堆成越来越长的返回栈，切回来又能恢复各自的滚动位置与未提交输入。
+
 ## 界面
 
 - **实时**：前置预览，框内左上角显示「名字 + 相似度」「LIVE/SPOOF + 分数」；下方三行常显指标（FPS、端到端、丢帧、三阶段耗时、进程 PID、在途/许可）；再下是注册输入框。

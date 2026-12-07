@@ -1,7 +1,5 @@
 package com.example.facialrecognitionhuman.ui.pages
 
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Face
@@ -13,63 +11,93 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.NavHostController
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
 import com.example.facialrecognitionhuman.ui.FaceViewModel
 
+/** 路由表。集中一处，避免字符串散落。 */
+private object Route {
+    const val REALTIME = "realtime"
+    const val GALLERY = "gallery"
+}
+
 /**
- * 两页 + 一个调试抽屉。
- * 切到人脸库时实时页会被销毁，相机随之释放；切回来重新绑定 —— 这是有意的，不在两边同时占着相机。
+ * 两页 + 一个调试抽屉，由 NavHost 承载。
+ *
+ * 切到人脸库时实时页会离开组合，相机随之释放；切回来重新绑定 —— 这是有意的，
+ * 不在两边同时占着相机。
+ *
+ * 底部 tab 的切换用 popUpTo(startDestination) + restoreState，保证：
+ * 1. 不会把两页堆成一个越来越长的返回栈；
+ * 2. 切回来能恢复各页自己的可保存状态（列表滚动位置、未提交的输入）。
  */
 @Composable
 fun MainCompose() {
     // ViewModel 跨配置变更存活：旋转屏幕不会重载模型、不清空计数
     val state: FaceViewModel = viewModel()
-    var tab by remember { mutableIntStateOf(0) }
+    val navController = rememberNavController()
     var showDebug by remember { mutableStateOf(false) }
 
-    // 没上 NavHost，但切页同样要保住各页自己的可保存状态（列表滚动位置、未提交的输入）。
-    // 每页离开组合时 remember 会被丢弃，只有 rememberSaveable 的内容会被这个 holder 收好。
-    val tabStateHolder = rememberSaveableStateHolder()
+    val backStackEntry by navController.currentBackStackEntryAsState()
+    val currentRoute = backStackEntry?.destination?.route
 
     Scaffold(
         bottomBar = {
             NavigationBar {
                 NavigationBarItem(
-                    selected = tab == 0,
-                    onClick = { tab = 0 },
+                    selected = currentRoute == Route.REALTIME,
+                    onClick = { navController.switchTab(Route.REALTIME) },
                     icon = { Icon(Icons.Default.Videocam, contentDescription = null) },
                     label = { Text("实时") },
                 )
                 NavigationBarItem(
-                    selected = tab == 1,
-                    onClick = { tab = 1 },
+                    selected = currentRoute == Route.GALLERY,
+                    onClick = { navController.switchTab(Route.GALLERY) },
                     icon = { Icon(Icons.Default.Face, contentDescription = null) },
                     label = { Text("人脸库") },
                 )
             }
         }
     ) { innerPadding ->
-        Box(Modifier.fillMaxSize().padding(innerPadding)) {
-            // key 用 tab：切走时保存、切回时恢复；相机不受影响，仍随 DisposableEffect 释放重绑
-            tabStateHolder.SaveableStateProvider(tab) {
-                when (tab) {
-                    0 -> RealtimePage(
-                        state = state,
-                        onOpenDebug = { showDebug = true },
-                    )
-                    else -> GalleryPage(state = state)
-                }
+        NavHost(
+            navController = navController,
+            startDestination = Route.REALTIME,
+            modifier = Modifier.padding(innerPadding),
+        ) {
+            composable(Route.REALTIME) {
+                RealtimePage(
+                    state = state,
+                    onOpenDebug = { showDebug = true },
+                )
+            }
+            composable(Route.GALLERY) {
+                GalleryPage(state = state)
             }
         }
     }
 
     if (showDebug) {
         DebugSheet(state = state, onDismiss = { showDebug = false })
+    }
+}
+
+/**
+ * tab 式跳转：回退到起始目的地并保存它的状态，同一目的不重复入栈。
+ * 不这么写的话，来回点两页会把返回栈堆到几十层，返回键要按几十次才能退出。
+ */
+private fun NavHostController.switchTab(route: String) {
+    navigate(route) {
+        popUpTo(graph.findStartDestination().id) { saveState = true }
+        launchSingleTop = true
+        restoreState = true
     }
 }
