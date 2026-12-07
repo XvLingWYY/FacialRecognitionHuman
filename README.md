@@ -75,6 +75,37 @@ export JAVA_HOME="D:/Program Files/Android/Android Studio/jbr"
 - **人脸库**：全部已录入名字，右侧 X 删除，DataStore 持久化。
 - **调试抽屉**：点指标条右侧「明细 ›」拉起，含进程/IPC/线程/信号量明细和实验开关。
 
+## 摄像头 I/O 事件链
+
+要求里让画出分层链路，这里把它落到具体代码与可观测点上：
+
+```
+硬件事件 / 驱动
+  └─ Sensor 行中断、DMA 写入 buffer
+        │  （应用层不可见，需内核 trace / Perfetto 的 camera 分类）
+        ▼
+Camera HAL / cameraserver（独立系统进程）
+        │  BufferQueue 出队
+        ▼
+CameraX / Camera2 框架
+        │  ImageAnalysis.STRING_KEEP_ONLY_LATEST
+        ▼
+应用回调  FaceAnalyzer.analyze()                 ← t0 帧到达
+        │  FramePermits.tryAcquire()               ← t1 拿到许可（许可满则丢帧）
+        │  copyRgbaToPixels() + image.close()
+        ▼
+任务投递  inference-worker 线程池                 ← t2 真正开始执行
+        │  （t1→t2 即"许可 → worker 开始"的排队等待）
+        ▼
+模型推理  FacePipeline.analyze()                  ← t3→t4 检测/活体/识别
+        ▼
+UI 更新   StateFlow → Compose Canvas 重绘
+```
+
+三段等待（t0→t1、t1→t2、t3→t4）都在调试抽屉的「I/O 事件链」里实时显示；`e2eMs` 是 t0→结果回调的总时长。
+
+> 普通应用拿不到硬件 IRQ 轨迹，也不能自己写中断服务程序。这里分析的是**中断驱动 I/O 的可观测路径**：硬件中断 → 驱动 → HAL → 框架回调 → 应用任务调度，越靠下的层只能在 Perfetto 里看到。
+
 ## 实测记录
 
 以下数据来自 **x86_64 Android 模拟器**，仅用于确认链路正确性，不能当验收数据 —— 真机数据必须在固定机型上重新采集。
