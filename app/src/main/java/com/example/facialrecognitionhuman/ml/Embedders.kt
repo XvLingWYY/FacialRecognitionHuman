@@ -135,6 +135,16 @@ class LivenessDetector(modelBytes: ByteArray) : AutoCloseable {
     var lastSoftmax: FloatArray = FloatArray(3)
         private set
 
+    /**
+     * 哪个输出下标代表"真人"。
+     *
+     * 原版 Silent-Face 的约定是 1（1/2/3 = 真人/打印/重放），但这份第三方 onnx
+     * 实测是 **2 = 真人**。默认值按实测结果设为 2；若换权重需在调试抽屉里重新确认，
+     * 判据是真人站在镜头前时三个 softmax 里最大那个的下标。
+     */
+    @Volatile
+    var realClassIndex: Int = 2
+
     /** 返回真人概率 0..1；推理失败返回 -1。 */
     fun liveScore(face80: Bitmap): Float {
         TensorPrep.toNchw(face80, buffer, pixels, mean = 0f, std = 255f, bgr = true)
@@ -164,12 +174,13 @@ class LivenessDetector(modelBytes: ByteArray) : AutoCloseable {
                         debugPrints--
                         android.util.Log.i(
                             "LivenessDetector",
-                            "softmax=[%.4f, %.4f, %.4f]".format(
+                            "softmax=[%.4f, %.4f, %.4f] realIndex=$realClassIndex".format(
                                 logits[0] / sum, logits[1] / sum, logits[2] / sum
                             )
                         )
                     }
-                    logits[1] / sum
+                    val idx = realClassIndex.coerceIn(0, 2)
+                    logits[idx] / sum
                 }
             }
         } catch (t: Throwable) {

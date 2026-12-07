@@ -160,6 +160,33 @@ fun DebugSheet(
                 )
             }
 
+            SectionTitle("活体：真人类别索引")
+            Text(
+                "第三方 onnx 的类别顺序不一定保留原版的 1=真人。按下面三个概率判断，" +
+                    "真人应落在最大的那个；选错了就会把真人判成攻击。",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                listOf(0, 1, 2).forEach { i ->
+                    FilterChip(
+                        selected = state.realClassIndex == i,
+                        onClick = { state.updateRealClassIndex(i) },
+                        label = { Text("real = $i", fontSize = 12.sp) },
+                    )
+                }
+                Text(
+                    "当前 ${state.realClassIndex}",
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
             SectionTitle("活体阈值（真机需重新标定）")
             Row(
                 modifier = Modifier.fillMaxWidth(),

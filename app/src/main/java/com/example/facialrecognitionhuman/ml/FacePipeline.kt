@@ -46,6 +46,13 @@ class FacePipeline(
     /** 最近一次活体的三类概率，调试抽屉展示。 */
     val livenessSoftmax: FloatArray get() = liveness.lastSoftmax
 
+    /** 真人类别在 softmax 里的下标；第三方 onnx 的类别顺序未必是原版的 1。 */
+    val realClassIndex: Int get() = liveness.realClassIndex
+
+    fun setRealClassIndex(index: Int) {
+        liveness.realClassIndex = index
+    }
+
     private val lock = Any()
 
     /** 最近一次推理的对齐图，注册时直接用，不重新抓帧。 */

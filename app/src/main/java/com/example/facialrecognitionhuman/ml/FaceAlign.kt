@@ -91,35 +91,35 @@ object FaceAlign {
     }
 
     /**
-     * 按框中心裁一块正方形并缩放。活体模型要求人脸约占输入的一半，
-     * 所以裁剪边长取框长边的 [expand] 倍（原版 Silent-Face 用 2.7）。
+     * 按框中心裁剪并缩放到 outSize。
      *
-     * 超出图像部分填黑，不缩小裁剪范围 —— 一旦把范围 clamp 到图内，
-     * 人脸的占比就变了，活体模型会直接判为攻击。
+     * 注意是宽高**各自**乘 [expand]，再拉伸成正方形 —— 原版 Silent-Face 的
+     * `_bbox_resize` 就是这么做的。之前我用"长边 × expand 取正方形"，
+     * 人脸在输入里的横纵比例和训练时不一致，活体分数会整体偏移。
+     *
+     * 超出图像部分填黑，不把裁剪范围 clamp 进图内（clamp 会改变人脸占比）。
      */
     fun cropSquare(src: Bitmap, box: RectF, expand: Float, outSize: Int): Bitmap {
         val cx = box.centerX()
         val cy = box.centerY()
-        val side = max(box.width(), box.height()) * expand
-        if (side <= 1f) return Bitmap.createBitmap(outSize, outSize, Bitmap.Config.ARGB_8888)
+        val cw = box.width() * expand
+        val ch = box.height() * expand
+        if (cw <= 1f || ch <= 1f) {
+            return Bitmap.createBitmap(outSize, outSize, Bitmap.Config.ARGB_8888)
+        }
 
-        val scale = outSize / side
-        val originX = cx - side / 2f
-        val originY = cy - side / 2f
+        val left = cx - cw / 2f
+        val top = cy - ch / 2f
 
         val out = Bitmap.createBitmap(outSize, outSize, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
         canvas.drawColor(0xFF000000.toInt())
-        val matrix = Matrix().apply {
-            setValues(
-                floatArrayOf(
-                    scale, 0f, -originX * scale,
-                    0f, scale, -originY * scale,
-                    0f, 0f, 1f,
-                )
-            )
-        }
-        canvas.drawBitmap(src, matrix, Paint(Paint.FILTER_BITMAP_FLAG))
+        canvas.drawBitmap(
+            src,
+            Rect(left.toInt(), top.toInt(), (left + cw).toInt(), (top + ch).toInt()),
+            RectF(0f, 0f, outSize.toFloat(), outSize.toFloat()),
+            Paint(Paint.FILTER_BITMAP_FLAG),
+        )
         return out
     }
 }

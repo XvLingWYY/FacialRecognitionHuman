@@ -69,9 +69,12 @@ class ModelSmokeTest {
         assertTrue("活体分数应在 0..1", face.liveScore in 0f..1f)
         assertTrue("框应落在图像内", face.box.left >= 0f && face.box.right <= bitmap.width + 1)
         assertTrue("应提取到 512 维特征", (face.embedding?.size ?: 0) == 512)
-        // 活体不做方向断言：lena 是数字图片而非摄像头真人，被判攻击属正常行为。
-        // 真机上要用真人重新标定阈值，见 README「已知限制」。
-        Log.i(TAG, "liveScore=${face.liveScore}（单张静态图，仅记录不作断言）")
+        // 这份 onnx 实测 2=真人，lena 应给出高真人分。若换权重必须重测这一条。
+        assertTrue(
+            "真人图活体分应 > 0.5（实际 ${face.liveScore}），索引错了就会落到个位数",
+            face.liveScore > 0.5f
+        )
+        Log.i(TAG, "liveScore=${face.liveScore}")
 
         pipeline.close()
     }

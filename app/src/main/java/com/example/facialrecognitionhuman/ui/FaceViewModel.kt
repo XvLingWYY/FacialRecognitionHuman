@@ -99,6 +99,15 @@ class FaceViewModel(application: Application) : AndroidViewModel(application) {
     /** 最近一次活体 softmax 三概率（真人/打印/重放），仅单进程路径有值。 */
     val livenessSoftmax: FloatArray? get() = pipeline?.livenessSoftmax
 
+    /** 真人在 softmax 里的下标。实测这份 onnx 是 2，不是原版的 1。 */
+    var realClassIndex by mutableStateOf(2)
+        private set
+
+    fun updateRealClassIndex(index: Int) {
+        realClassIndex = index
+        pipeline?.setRealClassIndex(index)
+    }
+
     var serviceState by mutableStateOf(ServiceState())
         private set
 
