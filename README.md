@@ -1,0 +1,126 @@
+# FacialRecognitionHuman
+
+《操作系统》综合实验 —— 基于 Android 的前置摄像头人脸检测、识别与活体检测。
+三个深度学习模型全部在设备端 ONNX Runtime 上运行，不联网。
+
+## 环境要求
+
+| 项 | 版本 |
+|---|---|
+| Android Studio | 与工程实际一致 |
+| Gradle / AGP | Gradle 9.6 / AGP 9.5.3 |
+| Kotlin | 2.2.10 |
+| compileSdk / targetSdk | 37 |
+| minSdk | 33（Android 13） |
+| JDK | 25（Android Studio 自带 jbr） |
+| 推理后端 | ONNX Runtime Android 1.20.0 |
+| ABI | arm64-v8a |
+
+编译：
+
+```bash
+export JAVA_HOME="D:/Program Files/Android/Android Studio/jbr"
+./gradlew :app:assembleDebug
+```
+
+产物：`app/build/outputs/apk/debug/app-debug.apk`
+
+> 如果 Gradle 卡在依赖解析，加 `--offline` 用本地缓存。
+
+## 三个模型
+
+模型文件放在 `app/src/main/assets/models/`，随 APK 一起打包。
+
+| 模型 | 文件 | 输入 | 输出 | 来源 |
+|---|---|---|---|---|
+| SCRFD-500M-KPS 人脸检测 | `scrfd_500m.onnx` | `[1,3,640,640]` | 9 个：3×stride(8/16/32) 的 score / bbox / kps | huggingface `kasireddy08/SCRFD_500m` |
+| EdgeFace-S 特征提取 | `edgeface_s.onnx` | `[1,3,112,112]` | `fc1 [1,512]` | huggingface `subhashhhhhh/lumen-faces-edgeface` |
+| MiniFASNetV2 活体 | `minifasnet_v2.onnx` | `[1,3,80,80]` | `[1,3]`（真人/打印/重放） | huggingface `garciafido/minifasnet-v2-anti-spoofing-onnx` |
+
+**与要求的差异，如实说明**：要求推荐 EdgeFace-XXS，但官方只发布了 `.pt` 权重，没有公开 ONNX。
+这里使用同系列 EdgeFace-S，输入输出接口完全一致（112×112 → 512 维），换成 XXS 的 onnx 只需替换 assets 文件，代码无需改动。
+
+许可：EdgeFace 为 CC-BY-NC-SA-4.0，仅用于教学实验，不得商用。
+
+## 数据流
+
+```
+相机 (CameraX, 640x480 RGBA)
+  → camera-analysis 线程：Semaphore 申请许可 + 像素接管 + 立刻归还 ImageProxy
+  → inference-worker 线程池：旋转 → SCRFD 检测 → 5 点对齐(112) → MiniFASNetV2 活体 → EdgeFace 特征 → 余弦匹配
+  → StateFlow 单帧结果
+  → UI 只渲染（Canvas 画框 + 关键点 + 框内标签）
+```
+
+活体排在识别之前：攻击画面不进入识别，既省一次推理，也避免把攻击样本写进模板库。
+
+## 操作系统机制落点（答辩对照）
+
+| 要求 | 代码位置 |
+|---|---|
+| 双进程 + Binder IPC | `ipc/InferenceService.kt`（`android:process=":inference"`）、`ipc/IFaceInference.aidl`、`ipc/InferenceClient.kt` |
+| 线程分工 | `camera/CameraPreview.kt`（`camera-analysis` / `inference-worker-N`）、`camera/FaceAnalyzer.kt` |
+| Semaphore 生产者—消费者 | `core/FramePermits.kt`（按帧计许可，满则丢帧，`finally` 必释放） |
+| 信号量动态状态 | 调试抽屉：许可可用/上限、在途任务、已处理帧、丢帧数 |
+| IPC 请求编号/时间/PID | `FaceReply.requestId / serverElapsedMs / serverPid` |
+| 故障隔离演练 | 调试抽屉「杀掉推理进程」→ 状态条显示「服务已断开」→「重连」 |
+| 单/双进程对比 | 调试抽屉「双进程模式」开关；切双进程时主进程主动释放 session |
+| I/O 事件链 | 帧到达 → 许可 → 投递 → 推理 → 结果回调，各段耗时进 `MetricsCollector` |
+
+## 界面
+
+- **实时**：前置预览，框内左上角显示「名字 + 相似度」「LIVE/SPOOF + 分数」；下方三行常显指标（FPS、端到端、丢帧、三阶段耗时、进程 PID、在途/许可）；再下是注册输入框。
+- **人脸库**：全部已录入名字，右侧 X 删除，DataStore 持久化。
+- **调试抽屉**：点指标条右侧「明细 ›」拉起，含进程/IPC/线程/信号量明细和实验开关。
+
+## 实测记录
+
+以下数据来自 **x86_64 Android 模拟器**，仅用于确认链路正确性，不能当验收数据 —— 真机数据必须在固定机型上重新采集。
+
+三模型冒烟测试（`./gradlew :app:connectedDebugAndroidTest`，输入为 assets 里一张 512×512 正面人脸图）：
+
+```
+detect: faces=1  detectMs=58  liveMs=6  recMs=9
+face[0] box=(207.1, 186.5, 356.2, 392.2)  score=0.8097
+        5 关键点 = (269.5,269.4)(334.2,271.5)(313.0,318.6)(270.6,346.3)(319.1,347.9)
+self-match: name=self  sim=1.0000006
+liveScore=0.0052   活体 softmax=[0.0003, 0.0052, 0.9945]
+```
+
+- SCRFD 解码与 NMS 正确：单人图 NMS 后恰好 1 张脸，置信度 0.81，5 点落位合理。
+- EdgeFace 正确：同一张脸与自己的模板余弦相似度 1.000，注册→匹配链路闭环。
+- 活体在**静态数字图片**上判为第三类（重放）概率 0.9945。这不算 bug：反欺骗模型看的是成像纹理，非摄像头采集的数字图被判攻击是预期行为。**真人能否通过必须在真机前摄上重测**，阈值可在调试抽屉里实时调。
+
+双进程（`/proc` 实测）：
+
+```
+主进程   pid 20879  com.example.facialrecognitionhuman
+推理进程 pid 21001  com.example.facialrecognitionhuman:inference
+状态条：双进程 · pid 21001 · 端到端 116~129ms · 检测 53~65ms
+杀掉推理进程后 → 系统重新拉起 21085，客户端自动重连，预览不中断
+```
+
+## 如何验证
+
+```bash
+# 三模型冒烟测试（需要连着设备/模拟器）
+./gradlew :app:connectedDebugAndroidTest
+
+# 看 IPC 与进程
+adb shell ps -A | grep facialrecognition
+```
+
+真机首次运行请依次确认：
+1. 预览画面正常，人脸框位置左右与画面一致（不一致就去调试抽屉关掉「预览坐标镜像」）。
+2. 框内标签贴着框内左上角，不出界。
+3. 真人站在镜头前，看框内显示 `LIVE 0.xx`；若一直是 `SPOOF`，到抽屉里把活体阈值调低并观察 `softmax` 三项分布。
+4. 单人、正对镜头，输入名字点注册 → 人脸库出现该名字 → 回到实时页应能认出名字与相似度。
+
+## 已知限制
+
+1. **活体预处理**按原版 Silent-Face 的 `ToTensor`（像素 /255）并强制 BGR 通道顺序实现。原版训练用 `Image.open`（RGB）、推理用 `cv2.imread`（BGR），本身就不一致；实测两者对结果影响极小（0.0053 → 0.0057），说明该模型主要依赖纹理而非颜色。真机上若真人被误判，调阈值或改 `ml/Embedders.kt` 里的 `mean/std`。
+2. **双进程逐帧走 JPEG q70**（约 40KB），是为了避开 Binder 1MB 事务上限；整幅 RGBA 是 1.2MB 会抛 `TransactionTooLargeException`。压缩开销计入端到端延迟。
+3. **推理串行化**：`FacePipeline` 内部有锁，线程池配置目前影响的是并行解码而非并行推理。真正并行需要每线程一份 session（内存 ×N）。
+4. **故障演练**中杀掉推理进程后，Android 会因 `BIND_AUTO_CREATE` 立刻重建服务，所以"断连提示"只闪过一两帧。要在界面上稳定观察到断连，需要把 `bind()` 改成不带 `AUTO_CREATE` 或加延迟重连。
+5. **APK 同时包含 arm64-v8a 与 x86_64**（便于模拟器验证），release 验收版应只留 arm64 以减小体积。
+6. **未完成**：Perfetto/Profiler 抓取、模型量化对照实验、实验报告与 PPT。这些必须在固定真机上采集数据，代码里没有伪造。

@@ -3,7 +3,7 @@ import org.gradle.internal.impldep.kotlinx.serialization.Serializable
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
-    id("org.jetbrains.kotlin.plugin.serialization") version "2.5.0"
+    alias(libs.plugins.kotlin.serialization)
 }
 
 android {
@@ -18,6 +18,11 @@ android {
         targetSdk = 37
         versionCode = 1
         versionName = "1.0"
+
+        // 真机是 arm64；x86_64 仅用于模拟器验证逻辑
+        ndk {
+            abiFilters += listOf("arm64-v8a", "x86_64")
+        }
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -36,10 +41,13 @@ android {
     }
     buildFeatures {
         compose = true
+        aidl = true
     }
 }
 
 dependencies {
+    implementation(libs.onnxruntime.android)
+    implementation(libs.androidx.compose.material.icons.extended)
     implementation(libs.jetbrains.kotlinx.serialization.json)
     implementation(libs.androidx.datastore.datastore.preferences4)
     implementation(libs.androidx.camera.core)

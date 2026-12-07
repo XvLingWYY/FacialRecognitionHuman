@@ -1,0 +1,212 @@
+package com.example.facialrecognitionhuman.camera
+
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.compose.ui.geometry.Offset
+import com.example.facialrecognitionhuman.core.BoxTracker
+import com.example.facialrecognitionhuman.core.FaceGeometry
+import com.example.facialrecognitionhuman.core.FaceHit
+import com.example.facialrecognitionhuman.core.FramePermits
+import com.example.facialrecognitionhuman.core.FrameResult
+import com.example.facialrecognitionhuman.core.LivenessStabilizer
+import com.example.facialrecognitionhuman.core.MetricsCollector
+import com.example.facialrecognitionhuman.data.model.FaceTemplate
+import com.example.facialrecognitionhuman.ipc.FrameProcessor
+import com.example.facialrecognitionhuman.ml.StageTiming
+import java.util.concurrent.ExecutorService
+import kotlin.math.min
+
+/**
+ * 相机帧分析器。
+ *
+ * 线程分工：
+ *  - analyze() 跑在 camera-analysis 线程，只做许可申请 + 像素接管 + 立刻归还 buffer
+ *  - 真正的推理丢到 inference-worker 线程池
+ *  - UI 主线程不碰模型
+ *
+ * 像素拷贝是必要代价：不拷就得一直占着 ImageProxy，CameraX 会阻塞后续帧，
+ * 在途任务就永远只有 1 个，Semaphore 限流也就失去意义。这一处同时也是
+ * 要求里"减少无效拷贝 / 缓冲区复用"的优化切入点。
+ */
+class FaceAnalyzer(
+    private val processorProvider: () -> FrameProcessor?,
+    private val worker: ExecutorService,
+    private val permits: FramePermits,
+    private val metrics: MetricsCollector,
+    private val mirror: () -> Boolean,
+    private val liveThreshold: () -> Float,
+    private val templates: () -> List<FaceTemplate>,
+    private val onResult: (FrameResult) -> Unit,
+) : ImageAnalysis.Analyzer {
+
+    private val tracker = BoxTracker()
+    private val stabilizer = LivenessStabilizer(requiredFrames = 3)
+
+    @Volatile
+    private var sequence = 0L
+
+    override fun analyze(image: ImageProxy) {
+        if (!permits.tryAcquire()) {
+            // 没拿到许可 = 消费者跟不上，直接丢帧
+            image.close()
+            return
+        }
+
+        val seq = ++sequence
+        val width = image.width
+        val height = image.height
+        val rotation = image.imageInfo.rotationDegrees
+        val startNanos = System.nanoTime()
+
+        val pixels = try {
+            copyRgbaToPixels(image, width, height)
+        } catch (t: Throwable) {
+            null
+        } finally {
+            image.close()
+        }
+
+        if (pixels == null) {
+            permits.release()
+            return
+        }
+
+        try {
+            worker.execute {
+                try {
+                    process(seq, width, height, rotation, pixels, startNanos)
+                } catch (t: Throwable) {
+                    // 异常路径也要放许可，否则一次崩溃就锁死整条管线
+                } finally {
+                    permits.release()
+                }
+            }
+        } catch (t: Throwable) {
+            permits.release()
+        }
+    }
+
+    private fun process(
+        seq: Long,
+        width: Int,
+        height: Int,
+        rotation: Int,
+        pixels: IntArray,
+        startNanos: Long,
+    ) {
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
+        val rotated = rotate(bitmap, rotation)
+        val rotW = rotated.width
+        val rotH = rotated.height
+
+        val timing = StageTiming()
+        val processor = processorProvider() ?: return
+        val inferences = processor.process(rotated, seq, templates(), timing)
+
+        val centers = inferences.map {
+            Offset(it.box.centerX() / rotW, it.box.centerY() / rotH)
+        }
+        val trackIds = tracker.assign(centers)
+        stabilizer.prune(trackIds.toSet())
+
+        val isMirror = mirror()
+        val threshold = liveThreshold()
+        val hits = inferences.mapIndexed { index, inf ->
+            val trackId = trackIds[index]
+            val liveOk = stabilizer.stabilize(trackId, inf.liveScore >= threshold)
+            FaceHit(
+                trackId = trackId,
+                box = FaceGeometry.rotatedRectToNormalized(inf.box, rotW, rotH, isMirror),
+                landmarks = (0 until 5).map { p ->
+                    FaceGeometry.rotatedPointToNormalized(
+                        inf.landmarks[p * 2],
+                        inf.landmarks[p * 2 + 1],
+                        rotW,
+                        rotH,
+                        isMirror,
+                    )
+                },
+                detectScore = inf.detectScore,
+                name = if (liveOk) inf.name else null,
+                similarity = if (liveOk) inf.similarity else 0f,
+                livenessOk = liveOk,
+                livenessScore = inf.liveScore,
+            )
+        }
+
+        val e2eMs = (System.nanoTime() - startNanos) / 1_000_000
+        metrics.onFrameCompleted(
+            e2eMs = e2eMs,
+            detectMs = timing.detect,
+            livenessMs = timing.live,
+            recognizeMs = timing.recognize,
+            faceCount = hits.size,
+        )
+
+        onResult(
+            FrameResult(
+                seq = seq,
+                faces = hits,
+                imageWidth = rotW,
+                imageHeight = rotH,
+                rotation = 0, // 已在管道内旋转完成，后续一律按正向图处理
+                mirror = isMirror,
+                detectMs = timing.detect,
+                livenessMs = timing.live,
+                recognizeMs = timing.recognize,
+                e2eMs = e2eMs,
+            )
+        )
+    }
+
+    private fun rotate(src: Bitmap, degrees: Int): Bitmap {
+        if (degrees % 360 == 0) return src
+        val matrix = Matrix().apply { postRotate(degrees.toFloat()) }
+        val out = Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
+        if (out !== src) src.recycle()
+        return out
+    }
+
+    /**
+     * RGBA_8888 -> ARGB int 数组。
+     * 摄像头 plane 的 rowStride 常大于 width*4，必须按行拷，不能整块 get。
+     */
+    private fun copyRgbaToPixels(image: ImageProxy, width: Int, height: Int): IntArray {
+        val plane = image.planes[0]
+        val buffer = plane.buffer
+        val rowStride = plane.rowStride
+        val out = IntArray(width * height)
+
+        if (rowStride == width * 4) {
+            val bytes = ByteArray(width * height * 4)
+            buffer.rewind()
+            buffer.get(bytes)
+            for (i in 0 until width * height) {
+                val p = i * 4
+                out[i] = ((bytes[p + 3].toInt() and 0xFF) shl 24) or
+                    ((bytes[p].toInt() and 0xFF) shl 16) or
+                    ((bytes[p + 1].toInt() and 0xFF) shl 8) or
+                    (bytes[p + 2].toInt() and 0xFF)
+            }
+        } else {
+            val row = ByteArray(rowStride)
+            for (y in 0 until height) {
+                buffer.position(y * rowStride)
+                val len = min(rowStride, buffer.remaining())
+                buffer.get(row, 0, len)
+                val base = y * width
+                for (x in 0 until width) {
+                    val p = x * 4
+                    out[base + x] = ((row[p + 3].toInt() and 0xFF) shl 24) or
+                        ((row[p].toInt() and 0xFF) shl 16) or
+                        ((row[p + 1].toInt() and 0xFF) shl 8) or
+                        (row[p + 2].toInt() and 0xFF)
+                }
+            }
+        }
+        return out
+    }
+}

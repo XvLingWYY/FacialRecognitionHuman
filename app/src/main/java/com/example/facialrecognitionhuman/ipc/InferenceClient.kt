@@ -1,0 +1,141 @@
+package com.example.facialrecognitionhuman.ipc
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.os.IBinder
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import com.example.facialrecognitionhuman.data.model.FaceTemplate
+
+/**
+ * 主进程侧的 Binder 客户端。
+ *
+ * 记录 IPC 请求次数、平均时延、失败次数和服务 PID —— 状态页直接展示这些数字，
+ * 也是"单进程 vs 双进程"对照实验的数据来源。
+ */
+class InferenceClient(private val context: Context) {
+
+    @Volatile
+    private var binder: IFaceInference? = null
+
+    var connected by mutableStateOf(false)
+        private set
+    var serverPid by mutableStateOf(0)
+        private set
+    var ipcCalls by mutableStateOf(0L)
+        private set
+    var ipcFailures by mutableStateOf(0L)
+        private set
+    var ipcLastMs by mutableStateOf(0L)
+        private set
+    var ipcAvgMs by mutableStateOf(0L)
+        private set
+
+    private var bound = false
+    private var lastTemplateSignature: String = ""
+
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            binder = IFaceInference.Stub.asInterface(service)
+            bound = true
+            connected = true
+            serverPid = runCatching { binder?.serverPid() ?: 0 }.getOrDefault(0)
+            lastTemplateSignature = ""
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            // 推理进程被杀或崩溃会走到这里
+            binder = null
+            connected = false
+            serverPid = 0
+            lastTemplateSignature = ""
+        }
+    }
+
+    fun bind() {
+        if (bound) return
+        val intent = Intent(context, InferenceService::class.java)
+        runCatching {
+            context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+            bound = true
+        }
+    }
+
+    fun unbind() {
+        if (!bound) return
+        runCatching { context.unbindService(connection) }
+        bound = false
+        binder = null
+        connected = false
+        serverPid = 0
+        lastTemplateSignature = ""
+    }
+
+    fun infer(jpeg: ByteArray, width: Int, height: Int, rotation: Int, seq: Long): FaceReply? {
+        val b = binder ?: return null
+        val t0 = System.nanoTime()
+        return try {
+            val reply = b.infer(jpeg, width, height, rotation, seq)
+            val ms = (System.nanoTime() - t0) / 1_000_000
+            ipcCalls += 1
+            ipcLastMs = ms
+            ipcAvgMs = if (ipcCalls == 1L) ms else (ipcAvgMs * (ipcCalls - 1) + ms) / ipcCalls
+            reply
+        } catch (t: Throwable) {
+            // DeadObjectException / TransactionTooLargeException 都算失败
+            ipcFailures += 1
+            connected = false
+            null
+        }
+    }
+
+    /** 模板变过才推，避免每帧都跨进程传一遍向量。 */
+    fun syncTemplates(templates: List<FaceTemplate>) {
+        val b = binder ?: return
+        val signature = templates.joinToString("|") { "${it.id}:${it.embedding.size}" }
+        if (signature == lastTemplateSignature) return
+
+        val names = Array(templates.size) { templates[it].name }
+        val dims = IntArray(templates.size) { templates[it].embedding.size }
+        val total = dims.sum()
+        val flat = FloatArray(total)
+        var offset = 0
+        for (t in templates) {
+            for (v in t.embedding) {
+                if (offset < total) flat[offset++] = v
+            }
+        }
+        runCatching {
+            b.updateTemplates(names, flat, dims)
+            lastTemplateSignature = signature
+        }
+    }
+
+    fun lastEmbedding(): FloatArray? {
+        val b = binder ?: return null
+        return runCatching {
+            b.lastEmbedding()?.takeIf { it.isNotEmpty() }
+        }.getOrNull()
+    }
+
+    fun refreshPid() {
+        serverPid = runCatching { binder?.serverPid() ?: 0 }.getOrDefault(0)
+    }
+
+    /** 故障演练：让推理进程自杀。 */
+    fun killService() {
+        runCatching { binder?.killSelf() }
+        connected = false
+        serverPid = 0
+    }
+
+    /** 断连后重新拉起服务。 */
+    fun reconnect() {
+        unbind()
+        ipcFailures = 0
+        bind()
+    }
+}
