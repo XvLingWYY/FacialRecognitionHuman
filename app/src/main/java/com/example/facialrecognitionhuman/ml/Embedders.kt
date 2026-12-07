@@ -50,11 +50,11 @@ internal object TensorPrep {
  * 说明：要求推荐 EdgeFace-XXS，但公开的 XXS 只有 .pt、没有 onnx 权重，
  * 这里用同系列 EdgeFace-S。接口完全一致，换成 XXS 的 onnx 只需替换 assets 文件。
  */
-class EdgeFaceEmbedder(modelBytes: ByteArray) : AutoCloseable {
+class EdgeFaceEmbedder(modelPath: String) : AutoCloseable {
 
     private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
     private val session: OrtSession = env.createSession(
-        modelBytes,
+        modelPath,
         OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(1)
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
@@ -63,7 +63,8 @@ class EdgeFaceEmbedder(modelBytes: ByteArray) : AutoCloseable {
     private val inputName: String = session.inputNames.first()
 
     private val size = 112
-    private val buffer = FloatBuffer.allocate(1 * 3 * size * size)
+    // 同 LivenessDetector：必须堆上 buffer，direct buffer 会被 ORT 读成 0
+    private val buffer: FloatBuffer = FloatBuffer.allocate(3 * size * size)
     private val pixels = IntArray(size * size)
 
     fun embed(aligned: Bitmap): FloatArray? {
@@ -111,20 +112,24 @@ class EdgeFaceEmbedder(modelBytes: ByteArray) : AutoCloseable {
  *
  * 预处理按原版 Silent-Face 的 ToTensor 语义（像素 /255）。
  */
-class LivenessDetector(modelBytes: ByteArray) : AutoCloseable {
+class LivenessDetector(modelPath: String) : AutoCloseable {
 
     private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
     private val session: OrtSession = env.createSession(
-        modelBytes,
+        modelPath,
         OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(1)
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            // 该模型由 torch 导出为 opset 18，开启 ALL_OPT 后输出退化成常数，
+            // 与输入无关（黑图/白图/真人输出完全相同）。关掉图优化可恢复正常。
+            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT)
         }
     )
     private val inputName: String = session.inputNames.first()
 
     private val size = 80
-    private val buffer = FloatBuffer.allocate(1 * 3 * size * size)
+    // 必须是堆上 FloatBuffer：ORT 1.20 的 createTensor(env, FloatBuffer, shape)
+    // 对 allocateDirect 的 buffer 读不到内容，会把全 0 送进模型（实测踩过）。
+    private val buffer: FloatBuffer = FloatBuffer.allocate(3 * size * size)
     private val pixels = IntArray(size * size)
 
     @Volatile
@@ -136,18 +141,25 @@ class LivenessDetector(modelBytes: ByteArray) : AutoCloseable {
         private set
 
     /**
-     * 哪个输出下标代表"真人"。
+     * 哪个输出下标代表"真人"。原版 Silent-Face 约定 1=真人（1/2/3 = 真人/打印/重放），
+     * 实测在正确预处理下也是 1：真人数码照 p1=0.959，黑图 p1=0.008。
      *
-     * 原版 Silent-Face 的约定是 1（1/2/3 = 真人/打印/重放），但这份第三方 onnx
-     * 实测是 **2 = 真人**。默认值按实测结果设为 2；若换权重需在调试抽屉里重新确认，
-     * 判据是真人站在镜头前时三个 softmax 里最大那个的下标。
+     * 注意：如果预处理错了（例如把 0-255 归一化成 [0,1]），模型会退化成常数输出
+     * [0,0,1]，那时无论选哪个下标都看不出问题，只会看到"所有人都被判成同一类"。
      */
     @Volatile
-    var realClassIndex: Int = 2
+    var realClassIndex: Int = 1
 
-    /** 返回真人概率 0..1；推理失败返回 -1。 */
+    /**
+     * 返回真人概率 0..1；推理失败返回 -1。
+     *
+     * 关键：**不做归一化**，直接送 0-255 原始像素，且通道顺序 RGB。
+     * 模型第一层 BN 的 running_var ≈ 923，说明训练输入就是 0-255 量级；
+     * 按 [0,1] 送进去会把 BN 输出压成常数，模型只能靠最后的 bias 猜，
+     * 结果是任何画面都给同一个答案（实测黑图/白图/真人的 logits 几乎相同）。
+     */
     fun liveScore(face80: Bitmap): Float {
-        TensorPrep.toNchw(face80, buffer, pixels, mean = 0f, std = 255f, bgr = true)
+        TensorPrep.toNchw(face80, buffer, pixels, mean = 0f, std = 1f, bgr = false)
         val tensor = OnnxTensor.createTensor(
             env, buffer, longArrayOf(1, 3, size.toLong(), size.toLong())
         )
@@ -188,6 +200,16 @@ class LivenessDetector(modelBytes: ByteArray) : AutoCloseable {
         } finally {
             tensor.close()
         }
+    }
+
+    /** 调试用：把送进模型的三个通道采样点打出来，确认张量不是空的。 */
+    fun debugTensorSample(face80: Bitmap): FloatArray {
+        TensorPrep.toNchw(face80, buffer, pixels, mean = 0f, std = 1f, bgr = false)
+        val plane = size * size
+        return floatArrayOf(
+            buffer.get(0), buffer.get(plane / 2), buffer.get(plane),
+            buffer.get(plane * 2), buffer.get(plane * 2 + plane / 2),
+        )
     }
 
     override fun close() {

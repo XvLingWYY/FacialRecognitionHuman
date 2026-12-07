@@ -35,7 +35,7 @@ export JAVA_HOME="D:/Program Files/Android/Android Studio/jbr"
 |---|---|---|---|---|
 | SCRFD-500M-KPS 人脸检测 | `scrfd_500m.onnx` | `[1,3,640,640]` | 9 个：3×stride(8/16/32) 的 score / bbox / kps | huggingface `kasireddy08/SCRFD_500m` |
 | EdgeFace-S 特征提取 | `edgeface_s.onnx` | `[1,3,112,112]` | `fc1 [1,512]` | huggingface `subhashhhhhh/lumen-faces-edgeface` |
-| MiniFASNetV2 活体 | `minifasnet_v2.onnx` | `[1,3,80,80]` | `[1,3]`（真人/打印/重放） | huggingface `garciafido/minifasnet-v2-anti-spoofing-onnx` |
+| MiniFASNetV2 活体 | `minifasnet_v2.onnx` | `[1,3,80,80]` | `[1,3]`（真人/打印/重放） | 官方 `2.7_80x80_MiniFASNetV2.pth` 用 torch 转 opset 11 |
 
 **与要求的差异，如实说明**：要求推荐 EdgeFace-XXS，但官方只发布了 `.pt` 权重，没有公开 ONNX。
 这里使用同系列 EdgeFace-S，输入输出接口完全一致（112×112 → 512 维），换成 XXS 的 onnx 只需替换 assets 文件，代码无需改动。
@@ -122,7 +122,9 @@ liveScore=0.9941   活体 softmax=[0.0003, 0.0056, 0.9941]
 
 - SCRFD 解码与 NMS 正确：单人图 NMS 后恰好 1 张脸，置信度 0.81，5 点落位合理。
 - EdgeFace 正确：同一张脸与自己的模板余弦相似度 1.000，注册→匹配链路闭环。
-- 活体：**这份第三方 onnx 的类别顺序是 `2 = 真人`**，而原版 Silent-Face 源码的约定是 `1 = 真人`。按 1 取值会把真人概率读成攻击概率（0.994 显示成 0.006），真人站在镜头前就只拿到个位数。默认值已按真机实测设为 2，调试抽屉里的「真人类别索引」可现场切 0/1/2 确认。
+- 活体：`softmax=[0.246, 0.665, 0.089]`，真人分 0.665；黑图 0.008、纯白 0.304、灰 0.248 —— 四种输入给出四种答案，说明张量确实参与了计算。类别顺序为 `1 = 真人`（原版 Silen-Face 约定）。
+
+活体这块踩过三个坑，都写进「已知限制」，换模型时务必重跑 `LivenessInputTest` 做同样三种输入的对照。
 
 双进程（`/proc` 实测）：
 
@@ -151,7 +153,11 @@ adb shell ps -A | grep facialrecognition
 
 ## 已知限制
 
-1. **活体预处理**按原版 Silent-Face 的 `ToTensor`（像素 /255）并强制 BGR 通道顺序实现。原版训练用 `Image.open`（RGB）、推理用 `cv2.imread`（BGR），本身就不一致；实测两者对结果影响极小（0.0053 → 0.0057），说明该模型主要依赖纹理而非颜色。真机上若真人被误判，调阈值或改 `ml/Embedders.kt` 里的 `mean/std`。
+1. **活体预处理有三个坑，且症状都一样：任何画面都输出同一个常数（通常 `[0,0,1]`）**，看起来像"模型把所有人都判成攻击"，实际是输入根本没进模型。
+   - 归一化：MiniFASNetV2 必须送 **0-255 原始像素**，不能 `/255`。判据是模型第一层 `bn1.running_var ≈ 923` —— 训练输入就是 0-255 量级，归一化会把第一层 BN 输出压成常数。
+   - 缓冲区：ORT 1.20 的 `createTensor(env, FloatBuffer, shape)` **读不到 `allocateDirect` 的 buffer**，会静默送 0 进模型。必须用 `FloatBuffer.allocate()` 堆内存。
+   - 图格式：torch 新导出器（opset 18）产出的图在 ORT 1.20 上也会退化成常数；用 `dynamo=False` 重新导出成 opset 11 正常。
+   - 排查方法：`LivenessInputTest` 用黑/白/灰/真人四种输入跑一遍，输出必须互不相同，否则就是上面三条之一。
 2. **双进程逐帧走 JPEG q70**（约 40KB），是为了避开 Binder 1MB 事务上限；整幅 RGBA 是 1.2MB 会抛 `TransactionTooLargeException`。压缩开销计入端到端延迟。
 3. **推理串行化**：`FacePipeline` 内部有锁，线程池配置目前影响的是并行解码而非并行推理。真正并行需要每线程一份 session（内存 ×N）。
 4. **故障演练**中杀掉推理进程后，Android 会因 `BIND_AUTO_CREATE` 立刻重建服务，所以"断连提示"只闪过一两帧。要在界面上稳定观察到断连，需要把 `bind()` 改成不带 `AUTO_CREATE` 或加延迟重连。

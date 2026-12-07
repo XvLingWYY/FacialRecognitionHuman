@@ -184,21 +184,44 @@ class FacePipeline(
     }
 }
 
-/** 从 assets 读模型到内存，交给 ORT 建 session。 */
+/** 从 assets 读模型，首次启动复制到 filesDir 后按路径加载。 */
 object ModelAssets {
     const val SCRFD = "scrfd_500m.onnx"
     const val EDGEFACE = "edgeface_s.onnx"
     const val MINIFAS = "minifasnet_v2.onnx"
 
-    fun load(context: android.content.Context, name: String): ByteArray =
-        context.assets.open("models/$name").use { it.readBytes() }
+    /** 更换 assets 里的模型时把这个数字加一，旧缓存会被整体清掉重拷。 */
+    private const val MODELS_VERSION = 3
+
+    /**
+     * 复制到 filesDir 并返回绝对路径。
+     *
+     * 不能直接把 assets 的 byte[] 丢给 createSession：ORT 在 ALL_OPT 优化阶段
+     * 需要 model_path 才能落盘常量，纯内存加载会抛 "model_path must not be empty"。
+     */
+    fun ensureFile(context: android.content.Context, name: String): String {
+        val dir = java.io.File(context.filesDir, "models").apply { mkdirs() }
+        val marker = java.io.File(dir, "models.version")
+        val stamp = marker.takeIf { it.exists() }?.readText()?.trim()
+        if (stamp != MODELS_VERSION.toString()) {
+            dir.listFiles()?.forEach { runCatching { it.delete() } }
+            marker.writeText(MODELS_VERSION.toString())
+        }
+        val target = java.io.File(dir, name)
+        if (!target.exists() || target.length() == 0L) {
+            context.assets.open("models/$name").use { input ->
+                target.outputStream().use { output -> input.copyTo(output) }
+            }
+        }
+        return target.absolutePath
+    }
 
     fun buildPipeline(context: android.content.Context): FacePipeline {
         val app = context.applicationContext
         return FacePipeline(
-            detector = ScrfdDetector(load(app, SCRFD)),
-            embedder = EdgeFaceEmbedder(load(app, EDGEFACE)),
-            liveness = LivenessDetector(load(app, MINIFAS)),
+            detector = ScrfdDetector(ensureFile(app, SCRFD)),
+            embedder = EdgeFaceEmbedder(ensureFile(app, EDGEFACE)),
+            liveness = LivenessDetector(ensureFile(app, MINIFAS)),
         )
     }
 

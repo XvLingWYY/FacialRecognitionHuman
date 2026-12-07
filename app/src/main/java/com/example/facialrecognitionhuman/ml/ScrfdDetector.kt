@@ -29,11 +29,11 @@ class Detection(
  *
  * 预处理 letterbox 到 640 保持长宽比，归一化 (x-127.5)/128。
  */
-class ScrfdDetector(modelBytes: ByteArray) : AutoCloseable {
+class ScrfdDetector(modelPath: String) : AutoCloseable {
 
     private val env: OrtEnvironment = OrtEnvironment.getEnvironment()
     private val session: OrtSession = env.createSession(
-        modelBytes,
+        modelPath,
         OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(1)
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
