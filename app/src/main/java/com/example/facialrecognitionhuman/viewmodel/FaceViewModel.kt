@@ -1,4 +1,4 @@
-package com.example.facialrecognitionhuman.ui
+package com.example.facialrecognitionhuman.viewmodel
 
 import android.app.Application
 import android.content.Context

@@ -25,7 +25,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.facialrecognitionhuman.ui.FaceViewModel
+import com.example.facialrecognitionhuman.viewmodel.FaceViewModel
 import kotlinx.coroutines.launch
 
 /**

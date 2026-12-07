@@ -39,7 +39,7 @@ import androidx.compose.ui.unit.sp
 import com.example.facialrecognitionhuman.camera.CameraPreview
 import com.example.facialrecognitionhuman.core.MetricsSnapshot
 import com.example.facialrecognitionhuman.data.model.FaceTemplate
-import com.example.facialrecognitionhuman.ui.FaceViewModel
+import com.example.facialrecognitionhuman.viewmodel.FaceViewModel
 import com.example.facialrecognitionhuman.ui.FaceOverlay
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch

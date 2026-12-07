@@ -22,7 +22,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
-import com.example.facialrecognitionhuman.ui.FaceViewModel
+import com.example.facialrecognitionhuman.viewmodel.FaceViewModel
 
 /** 路由表。集中一处，避免字符串散落。 */
 private object Route {
