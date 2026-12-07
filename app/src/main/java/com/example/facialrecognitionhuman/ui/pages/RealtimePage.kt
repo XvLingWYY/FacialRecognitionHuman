@@ -233,6 +233,13 @@ fun RealtimePage(
             Button(onClick = { register() }) { Text("注册") }
         }
 
+        Text(
+            text = "注册的人脸特征只保存在本机，不上传；请仅录入本人或已获授权的人脸。",
+            fontSize = 10.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 4.dp),
+        )
+
         Spacer(Modifier.height(4.dp))
     }
 }

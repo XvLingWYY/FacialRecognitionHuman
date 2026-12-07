@@ -59,13 +59,15 @@ export JAVA_HOME="D:/Program Files/Android/Android Studio/jbr"
 | 要求 | 代码位置 |
 |---|---|
 | 双进程 + Binder IPC | `ipc/InferenceService.kt`（`android:process=":inference"`）、`ipc/IFaceInference.aidl`、`ipc/InferenceClient.kt` |
-| 线程分工 | `camera/CameraPreview.kt`（`camera-analysis` / `inference-worker-N`）、`camera/FaceAnalyzer.kt` |
+| 线程分工 | `camera/CameraPreview.kt`（`camera-analysis` / `inference-worker-N`）、`camera/FaceAnalyzer.kt`；抽屉里可切 1/2/4 线程 |
 | Semaphore 生产者—消费者 | `core/FramePermits.kt`（按帧计许可，满则丢帧，`finally` 必释放） |
 | 信号量动态状态 | 调试抽屉：许可可用/上限、在途任务、已处理帧、丢帧数 |
 | IPC 请求编号/时间/PID | `FaceReply.requestId / serverElapsedMs / serverPid` |
 | 故障隔离演练 | 调试抽屉「杀掉推理进程」→ 状态条显示「服务已断开」→「重连」 |
 | 单/双进程对比 | 调试抽屉「双进程模式」开关；切双进程时主进程主动释放 session |
-| I/O 事件链 | 帧到达 → 许可 → 投递 → 推理 → 结果回调，各段耗时进 `MetricsCollector` |
+| I/O 事件链 | 三段独立计时：帧到达→拿到许可、许可→worker 开始、推理本体；抽屉「I/O 事件链」展示 |
+| 资源指标 | 抽屉「资源」：Java 堆、进程 PSS、本线程累计 CPU |
+| 知情同意 | 实时页注册区下方固定提示：特征仅存本机、只录本人或已授权人脸 |
 
 ## 界面
 

@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -55,6 +56,10 @@ fun DebugSheet(
     var processed by remember { mutableStateOf(0L) }
     var dropped by remember { mutableStateOf(0L) }
     var limit by remember { mutableStateOf(state.permits.limit) }
+    var heapUsedMb by remember { mutableStateOf(0L) }
+    var heapMaxMb by remember { mutableStateOf(0L) }
+    var pssMb by remember { mutableStateOf(0L) }
+    var uiCpuMs by remember { mutableStateOf(0L) }
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -64,6 +69,16 @@ fun DebugSheet(
             processed = state.permits.processed
             dropped = state.permits.dropped
             limit = state.permits.limit
+
+            val rt = Runtime.getRuntime()
+            heapUsedMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024)
+            heapMaxMb = rt.maxMemory() / (1024 * 1024)
+            runCatching {
+                val info = android.os.Debug.MemoryInfo()
+                android.os.Debug.getMemoryInfo(info)
+                pssMb = info.totalPss / 1024L
+                uiCpuMs = android.os.Debug.threadCpuTimeNanos() / 1_000_000
+            }
             delay(300)
         }
     }
@@ -95,12 +110,25 @@ fun DebugSheet(
             )
             InfoRow("IPC 请求次数", (client?.ipcCalls ?: 0).toString())
             InfoRow("IPC 最近 / 平均时延", "${client?.ipcLastMs ?: 0} / ${client?.ipcAvgMs ?: 0} ms")
-            InfoRow("IPC 失败次数", (client?.ipcFailures ?: 0).toString())
+            InfoRow("IPC 失败 / 超时", "${client?.ipcFailures ?: 0} / ${client?.ipcTimeouts ?: 0}")
 
             SectionTitle("线程")
             InfoRow("相机帧分析线程", "camera-analysis（1）")
             InfoRow("推理线程池", "inference-worker × ${state.inferenceThreads}")
             InfoRow("UI 主线程", "只渲染，不做推理")
+
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                listOf(1, 2, 4).forEach { n ->
+                    FilterChip(
+                        selected = state.inferenceThreads == n,
+                        onClick = { state.changeInferenceThreads(n) },
+                        label = { Text("$n 线程", fontSize = 12.sp) },
+                    )
+                }
+            }
 
             SectionTitle("信号量 / 队列")
             InfoRow("许可 可用/上限", "$available / $limit")
@@ -109,6 +137,16 @@ fun DebugSheet(
             InfoRow("丢帧数", dropped.toString())
             InfoRow("有效分析 FPS", "%.1f".format(snapshot.analysisFps))
             InfoRow("端到端 P50 / P95", "${snapshot.e2eP50} / ${snapshot.e2eP95} ms")
+
+            SectionTitle("I/O 事件链（各环节等待）")
+            InfoRow("帧到达 → 拿到许可", "${snapshot.permitWaitMs} ms")
+            InfoRow("许可 → worker 开始", "${snapshot.queueWaitMs} ms")
+            InfoRow("推理本体", "${snapshot.inferMs} ms")
+
+            SectionTitle("资源")
+            InfoRow("Java 堆 已用/上限", "$heapUsedMb / $heapMaxMb MB")
+            InfoRow("进程 PSS", "$pssMb MB")
+            InfoRow("本线程累计 CPU", "$uiCpuMs ms")
 
             SectionTitle("阶段耗时")
             InfoRow("检测", "${snapshot.detectMs} ms")

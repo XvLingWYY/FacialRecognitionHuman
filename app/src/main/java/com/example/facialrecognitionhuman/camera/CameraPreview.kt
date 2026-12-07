@@ -65,7 +65,8 @@ fun CameraPreview(
     val processorState = rememberUpdatedState(processorProvider)
     val liveThresholdState = rememberUpdatedState(liveThreshold)
 
-    DisposableEffect(activity) {
+    // 线程数参与 key：改线程数会重建相机绑定，这是"配置切换"的正确语义
+    DisposableEffect(activity, inferenceThreads) {
         if (activity == null) return@DisposableEffect onDispose { }
 
         val analysisExecutor: ExecutorService =

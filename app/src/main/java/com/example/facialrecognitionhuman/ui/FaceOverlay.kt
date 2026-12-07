@@ -133,8 +133,15 @@ private fun FaceTag(
                 .padding(horizontal = 5.dp, vertical = 1.dp),
         )
         Text(
-            text = if (face.livenessOk) "LIVE %.2f".format(face.livenessScore)
-            else "SPOOF %.2f".format(face.livenessScore),
+            text = buildString {
+                if (face.livenessOk) {
+                    append("LIVE %.2f".format(face.livenessScore))
+                } else {
+                    append("SPOOF %.2f".format(face.livenessScore))
+                }
+                // 检测置信度按要求的四项展示之一
+                append(" · det %.2f".format(face.detectScore))
+            },
             color = face.color(),
             fontSize = 10.sp,
             modifier = Modifier
