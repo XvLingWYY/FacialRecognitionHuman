@@ -25,6 +25,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,7 +68,8 @@ fun RealtimePage(
     var dropped by remember { mutableStateOf(0L) }
     var processed by remember { mutableStateOf(0L) }
 
-    var nameInput by remember { mutableStateOf("") }
+    // rememberSaveable：切到人脸库再切回来，没提交的名字还在
+    var nameInput by rememberSaveable { mutableStateOf("") }
     var hint by remember { mutableStateOf<String?>(null) }
     var hintIsError by remember { mutableStateOf(false) }
 

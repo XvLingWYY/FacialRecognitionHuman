@@ -16,6 +16,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -31,6 +32,10 @@ fun MainCompose() {
     val state: FaceViewModel = viewModel()
     var tab by remember { mutableIntStateOf(0) }
     var showDebug by remember { mutableStateOf(false) }
+
+    // 没上 NavHost，但切页同样要保住各页自己的可保存状态（列表滚动位置、未提交的输入）。
+    // 每页离开组合时 remember 会被丢弃，只有 rememberSaveable 的内容会被这个 holder 收好。
+    val tabStateHolder = rememberSaveableStateHolder()
 
     Scaffold(
         bottomBar = {
@@ -51,12 +56,15 @@ fun MainCompose() {
         }
     ) { innerPadding ->
         Box(Modifier.fillMaxSize().padding(innerPadding)) {
-            when (tab) {
-                0 -> RealtimePage(
-                    state = state,
-                    onOpenDebug = { showDebug = true },
-                )
-                else -> GalleryPage(state = state)
+            // key 用 tab：切走时保存、切回时恢复；相机不受影响，仍随 DisposableEffect 释放重绑
+            tabStateHolder.SaveableStateProvider(tab) {
+                when (tab) {
+                    0 -> RealtimePage(
+                        state = state,
+                        onOpenDebug = { showDebug = true },
+                    )
+                    else -> GalleryPage(state = state)
+                }
             }
         }
     }
