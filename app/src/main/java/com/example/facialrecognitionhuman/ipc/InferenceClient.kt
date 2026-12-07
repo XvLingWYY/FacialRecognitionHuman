@@ -33,6 +33,14 @@ class InferenceClient(private val context: Context) {
         private set
     var ipcAvgMs by mutableStateOf(0L)
         private set
+    var ipcTimeouts by mutableStateOf(0L)
+        private set
+
+    /** Binder 是同步调用，没法直接设超时，所以放到可取消的 Future 里等。 */
+    private val callExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ipc-call")
+    }
+    private val timeoutMs = 2000L
 
     private var bound = false
     private var lastTemplateSignature: String = ""
@@ -77,13 +85,22 @@ class InferenceClient(private val context: Context) {
     fun infer(jpeg: ByteArray, width: Int, height: Int, rotation: Int, seq: Long): FaceReply? {
         val b = binder ?: return null
         val t0 = System.nanoTime()
+        val future = callExecutor.submit<FaceReply?> {
+            b.infer(jpeg, width, height, rotation, seq)
+        }
         return try {
-            val reply = b.infer(jpeg, width, height, rotation, seq)
+            val reply = future.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
             val ms = (System.nanoTime() - t0) / 1_000_000
             ipcCalls += 1
             ipcLastMs = ms
             ipcAvgMs = if (ipcCalls == 1L) ms else (ipcAvgMs * (ipcCalls - 1) + ms) / ipcCalls
             reply
+        } catch (t: java.util.concurrent.TimeoutException) {
+            // 服务端卡死或进程假死：放弃这一帧，计入超时
+            future.cancel(true)
+            ipcTimeouts += 1
+            ipcFailures += 1
+            null
         } catch (t: Throwable) {
             // DeadObjectException / TransactionTooLargeException 都算失败
             ipcFailures += 1

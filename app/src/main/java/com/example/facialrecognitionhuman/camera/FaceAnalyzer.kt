@@ -48,17 +48,18 @@ class FaceAnalyzer(
     private var sequence = 0L
 
     override fun analyze(image: ImageProxy) {
+        val arriveNanos = System.nanoTime()
         if (!permits.tryAcquire()) {
             // 没拿到许可 = 消费者跟不上，直接丢帧
             image.close()
             return
         }
+        val permitNanos = System.nanoTime()
 
         val seq = ++sequence
         val width = image.width
         val height = image.height
         val rotation = image.imageInfo.rotationDegrees
-        val startNanos = System.nanoTime()
 
         val pixels = try {
             copyRgbaToPixels(image, width, height)
@@ -75,8 +76,9 @@ class FaceAnalyzer(
 
         try {
             worker.execute {
+                val workStartNanos = System.nanoTime()
                 try {
-                    process(seq, width, height, rotation, pixels, startNanos)
+                    process(seq, width, height, rotation, pixels, arriveNanos, permitNanos, workStartNanos)
                 } catch (t: Throwable) {
                     // 异常路径也要放许可，否则一次崩溃就锁死整条管线
                 } finally {
@@ -94,7 +96,9 @@ class FaceAnalyzer(
         height: Int,
         rotation: Int,
         pixels: IntArray,
-        startNanos: Long,
+        arriveNanos: Long,
+        permitNanos: Long,
+        workStartNanos: Long,
     ) {
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
@@ -104,7 +108,9 @@ class FaceAnalyzer(
 
         val timing = StageTiming()
         val processor = processorProvider() ?: return
+        val inferStart = System.nanoTime()
         val inferences = processor.process(rotated, seq, templates(), timing)
+        val inferMs = (System.nanoTime() - inferStart) / 1_000_000
 
         val centers = inferences.map {
             Offset(it.box.centerX() / rotW, it.box.centerY() / rotH)
@@ -137,13 +143,18 @@ class FaceAnalyzer(
             )
         }
 
-        val e2eMs = (System.nanoTime() - startNanos) / 1_000_000
+        val e2eMs = (System.nanoTime() - arriveNanos) / 1_000_000
+        val permitWaitMs = (permitNanos - arriveNanos) / 1_000_000
+        val queueWaitMs = (workStartNanos - permitNanos) / 1_000_000
         metrics.onFrameCompleted(
             e2eMs = e2eMs,
             detectMs = timing.detect,
             livenessMs = timing.live,
             recognizeMs = timing.recognize,
             faceCount = hits.size,
+            permitWaitMs = permitWaitMs,
+            queueWaitMs = queueWaitMs,
+            inferMs = inferMs,
         )
 
         onResult(
@@ -158,6 +169,9 @@ class FaceAnalyzer(
                 livenessMs = timing.live,
                 recognizeMs = timing.recognize,
                 e2eMs = e2eMs,
+                permitWaitMs = permitWaitMs,
+                queueWaitMs = queueWaitMs,
+                inferMs = inferMs,
             )
         )
     }

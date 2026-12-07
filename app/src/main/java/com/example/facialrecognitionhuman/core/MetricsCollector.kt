@@ -11,6 +11,10 @@ data class MetricsSnapshot(
     val recognizeMs: Long = 0,
     val e2eP50: Long = 0,
     val e2eP95: Long = 0,
+    /** 事件链等待：帧到达→许可、许可→worker 开始、推理本体 */
+    val permitWaitMs: Long = 0,
+    val queueWaitMs: Long = 0,
+    val inferMs: Long = 0,
 )
 
 /**
@@ -37,12 +41,24 @@ class MetricsCollector(private val windowSize: Int = 64) {
     @Volatile
     private var lastFaceCount = 0
 
+    @Volatile
+    private var lastPermitWaitMs = 0L
+
+    @Volatile
+    private var lastQueueWaitMs = 0L
+
+    @Volatile
+    private var lastInferMs = 0L
+
     fun onFrameCompleted(
         e2eMs: Long,
         detectMs: Long,
         livenessMs: Long,
         recognizeMs: Long,
         faceCount: Int,
+        permitWaitMs: Long = 0,
+        queueWaitMs: Long = 0,
+        inferMs: Long = 0,
         now: Long = System.nanoTime() / 1_000_000,
     ) {
         synchronized(this) {
@@ -58,6 +74,9 @@ class MetricsCollector(private val windowSize: Int = 64) {
             lastLivenessMs = livenessMs
             lastRecognizeMs = recognizeMs
             lastFaceCount = faceCount
+            lastPermitWaitMs = permitWaitMs
+            lastQueueWaitMs = queueWaitMs
+            lastInferMs = inferMs
         }
     }
 
@@ -80,6 +99,9 @@ class MetricsCollector(private val windowSize: Int = 64) {
             recognizeMs = lastRecognizeMs,
             e2eP50 = p50,
             e2eP95 = p95,
+            permitWaitMs = lastPermitWaitMs,
+            queueWaitMs = lastQueueWaitMs,
+            inferMs = lastInferMs,
         )
     }
 
@@ -91,5 +113,8 @@ class MetricsCollector(private val windowSize: Int = 64) {
         lastLivenessMs = 0
         lastRecognizeMs = 0
         lastFaceCount = 0
+        lastPermitWaitMs = 0
+        lastQueueWaitMs = 0
+        lastInferMs = 0
     }
 }

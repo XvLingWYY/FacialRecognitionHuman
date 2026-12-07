@@ -38,4 +38,10 @@ data class FrameResult(
     val livenessMs: Long = 0,
     val recognizeMs: Long = 0,
     val e2eMs: Long = 0,
+    /** 帧到达到拿到 Semaphore 许可的等待 */
+    val permitWaitMs: Long = 0,
+    /** 许可到 worker 线程真正开始处理的排队等待 */
+    val queueWaitMs: Long = 0,
+    /** 推理本体耗时（不含排队与拷贝） */
+    val inferMs: Long = 0,
 )
