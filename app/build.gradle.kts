@@ -47,6 +47,7 @@ android {
 
 dependencies {
     implementation(libs.onnxruntime.android)
+    implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.compose.material.icons.extended)
     implementation(libs.jetbrains.kotlinx.serialization.json)
     implementation(libs.androidx.datastore.datastore.preferences4)

@@ -25,7 +25,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.facialrecognitionhuman.ui.AppState
+import com.example.facialrecognitionhuman.ui.FaceViewModel
 import kotlinx.coroutines.launch
 
 /**
@@ -34,7 +34,7 @@ import kotlinx.coroutines.launch
  */
 @Composable
 fun GalleryPage(
-    state: AppState,
+    state: FaceViewModel,
     modifier: Modifier = Modifier,
 ) {
     val templates by state.repository.templates.collectAsState()

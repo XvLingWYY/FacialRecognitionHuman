@@ -1,10 +1,13 @@
 package com.example.facialrecognitionhuman.ui
 
+import android.app.Application
 import android.content.Context
 import android.os.Process
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
 import com.example.facialrecognitionhuman.core.FramePermits
 import com.example.facialrecognitionhuman.core.FrameResult
 import com.example.facialrecognitionhuman.core.MetricsCollector
@@ -38,11 +41,17 @@ data class ServiceState(
 )
 
 /**
- * 全局状态容器。一个 Activity 生命周期内有效，旋转屏幕会重建（相机随之重绑）。
+ * 全局状态容器。
+ *
+ * 挂在 ViewModel 上而不是 remember 里：旋转屏幕或进后台回来时 Activity 会重建，
+ * 但 ViewModel 存活，三个 ONNX session 不用重新加载（省 1~2 秒），
+ * 双进程开关、活体阈值、IPC 计数也不会被重置。
  *
  * 单帧结果只有一份 [frame]，三个界面都订阅它，不做各自缓存。
  */
-class AppState(private val appContext: Context) {
+class FaceViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val appContext: Context = application.applicationContext
 
     val repository: FaceRepository = FaceRepository.get(appContext)
     val permits: FramePermits = FramePermits(2)
@@ -175,5 +184,24 @@ class AppState(private val appContext: Context) {
 
     fun updateService(state: ServiceState) {
         serviceState = state
+    }
+
+    init {
+        // ViewModel 只创建一次，模型与模板库都在这里加载
+        viewModelScope.launch {
+            repository.load()
+            loadModels()
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        runCatching { client?.unbind() }
+        val toClose = pipeline
+        pipeline = null
+        localProcessor = null
+        if (toClose != null) {
+            CoroutineScope(Dispatchers.IO).launch { runCatching { toClose.close() } }
+        }
     }
 }

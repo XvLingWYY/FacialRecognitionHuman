@@ -12,15 +12,14 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
-import com.example.facialrecognitionhuman.ui.AppState
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.facialrecognitionhuman.ui.FaceViewModel
 
 /**
  * 两页 + 一个调试抽屉。
@@ -28,15 +27,10 @@ import com.example.facialrecognitionhuman.ui.AppState
  */
 @Composable
 fun MainCompose() {
-    val context = LocalContext.current
-    val state = remember { AppState(context.applicationContext) }
+    // ViewModel 跨配置变更存活：旋转屏幕不会重载模型、不清空计数
+    val state: FaceViewModel = viewModel()
     var tab by remember { mutableIntStateOf(0) }
     var showDebug by remember { mutableStateOf(false) }
-
-    LaunchedEffect(Unit) {
-        state.repository.load()
-        state.loadModels()
-    }
 
     Scaffold(
         bottomBar = {

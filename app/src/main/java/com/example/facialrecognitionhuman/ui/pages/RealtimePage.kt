@@ -1,5 +1,6 @@
 package com.example.facialrecognitionhuman.ui.pages
 
+import android.content.res.Configuration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -28,6 +29,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -36,7 +38,7 @@ import androidx.compose.ui.unit.sp
 import com.example.facialrecognitionhuman.camera.CameraPreview
 import com.example.facialrecognitionhuman.core.MetricsSnapshot
 import com.example.facialrecognitionhuman.data.model.FaceTemplate
-import com.example.facialrecognitionhuman.ui.AppState
+import com.example.facialrecognitionhuman.ui.FaceViewModel
 import com.example.facialrecognitionhuman.ui.FaceOverlay
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -47,7 +49,7 @@ import kotlinx.coroutines.launch
  */
 @Composable
 fun RealtimePage(
-    state: AppState,
+    state: FaceViewModel,
     onOpenDebug: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -56,6 +58,8 @@ fun RealtimePage(
     val pipeline = state.pipeline
     val dual = state.dualProcess
     val client = state.client
+    // 横屏时高度不够，底部控件必须压缩，否则预览被挤成一条
+    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
     var snapshot by remember { mutableStateOf(MetricsSnapshot()) }
     var permitsAvailable by remember { mutableStateOf(0) }
@@ -204,6 +208,7 @@ fun RealtimePage(
             serviceConnected = !dual || (client?.connected == true),
             modelReady = state.serviceState.modelReady || dual,
             onOpenDebug = onOpenDebug,
+            compact = isLandscape,
         )
 
         if (hint != null) {
@@ -233,15 +238,16 @@ fun RealtimePage(
             Button(onClick = { register() }) { Text("注册") }
         }
 
-        Text(
-            text = "注册的人脸特征只保存在本机，不上传；请仅录入本人或已获授权的人脸。",
-            fontSize = 10.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 4.dp),
-        )
+        if (!isLandscape) {
+            Text(
+                text = "注册的人脸特征只保存在本机，不上传；请仅录入本人或已获授权的人脸。",
+                fontSize = 10.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 4.dp),
+            )
+        }
 
-        Spacer(Modifier.height(4.dp))
-    }
+        Spacer(Modifier.height(4.dp))    }
 }
 
 /**
@@ -261,12 +267,13 @@ private fun StatusPanel(
     serviceConnected: Boolean,
     modelReady: Boolean,
     onOpenDebug: () -> Unit,
+    compact: Boolean = false,
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(MaterialTheme.colorScheme.surfaceVariant)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .padding(horizontal = 12.dp, vertical = if (compact) 3.dp else 6.dp),
     ) {
         Text(
             text = "FPS %.1f · 端到端 %dms · 丢帧 %d · 已处理 %d"
@@ -275,12 +282,14 @@ private fun StatusPanel(
             fontWeight = FontWeight.Medium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Text(
-            text = "检测 %d · 活体 %d · 识别 %d ms · 脸数 %d"
-                .format(snapshot.detectMs, snapshot.livenessMs, snapshot.recognizeMs, snapshot.faceCount),
-            fontSize = 11.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        if (!compact) {
+            Text(
+                text = "检测 %d · 活体 %d · 识别 %d ms · 脸数 %d"
+                    .format(snapshot.detectMs, snapshot.livenessMs, snapshot.recognizeMs, snapshot.faceCount),
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 text = "$serviceMode · pid $servicePid · 在途 $inFlight/$permitLimit · 许可 $permitsAvailable · " +
