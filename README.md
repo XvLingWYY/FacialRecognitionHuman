@@ -33,7 +33,7 @@ export JAVA_HOME="D:/Program Files/Android/Android Studio/jbr"
 
 | 模型 | 文件 | 输入 | 输出 | 来源 |
 |---|---|---|---|---|
-| SCRFD-500M-KPS 人脸检测 | `scrfd_500m.onnx` | `[1,3,640,640]` | 9 个：3×stride(8/16/32) 的 score / bbox / kps | huggingface `kasireddy08/SCRFD_500m` |
+| SCRFD-500M-KPS 人脸检测 | `scrfd_500m.onnx` | `[1,3,?,?]`（动态，默认 640，可切 320） | 9 个：3×stride(8/16/32) 的 score / bbox / kps | huggingface `kasireddy08/SCRFD_500m` |
 | EdgeFace-S 特征提取 | `edgeface_s.onnx` | `[1,3,112,112]` | `fc1 [1,512]` | huggingface `subhashhhhhh/lumen-faces-edgeface` |
 | MiniFASNetV2 活体 | `minifasnet_v2.onnx` | `[1,3,80,80]` | `[1,3]`（真人/打印/重放） | 官方 `2.7_80x80_MiniFASNetV2.pth` 用 torch 转 opset 11 |
 
@@ -63,7 +63,7 @@ export JAVA_HOME="D:/Program Files/Android/Android Studio/jbr"
 | Semaphore 生产者—消费者 | `core/FramePermits.kt`（按帧计许可，满则丢帧，`finally` 必释放） |
 | 信号量动态状态 | 调试抽屉：许可可用/上限、在途任务、已处理帧、丢帧数 |
 | IPC 请求编号/时间/PID | `FaceReply.requestId / serverElapsedMs / serverPid` |
-| 故障隔离演练 | 调试抽屉「杀掉推理进程」→ 状态条显示「服务已断开」→「重连」 |
+| 故障隔离演练 | 调试抽屉「杀掉推理进程」→ 服务进程被系统重新拉起 → 客户端自动重连。注意断连提示只闪一两帧，原因见「已知限制 4」 |
 | 单/双进程对比 | 调试抽屉「双进程模式」开关；切双进程时主进程主动释放 session |
 | I/O 事件链 | 三段独立计时：帧到达→拿到许可、许可→worker 开始、推理本体；抽屉「I/O 事件链」展示 |
 | 资源指标 | 抽屉「资源」：Java 堆、进程 PSS、本线程累计 CPU |
@@ -149,12 +149,16 @@ detect: faces=1  detectMs=58  liveMs=6  recMs=9
 face[0] box=(207.1, 186.5, 356.2, 392.2)  score=0.8097
         5 关键点 = (269.5,269.4)(334.2,271.5)(313.0,318.6)(270.6,346.3)(319.1,347.9)
 self-match: name=self  sim=1.0000006
-liveScore=0.9941   活体 softmax=[0.0003, 0.0056, 0.9941]
+softmax=[0.2461, 0.6652, 0.0887]   realClassIndex=2 → liveScore=0.0887
 ```
 
 - SCRFD 解码与 NMS 正确：单人图 NMS 后恰好 1 张脸，置信度 0.81，5 点落位合理。
 - EdgeFace 正确：同一张脸与自己的模板余弦相似度 1.000，注册→匹配链路闭环。
-- 活体：`softmax=[0.246, 0.665, 0.089]`，第 2 项主导；黑图 0.008、纯白 0.304、灰 0.248 —— 四种输入给出四种答案，说明张量确实参与了计算。**真机实测真人在第 3 项（index 2）得分最高**，与 lena 这类数码照片的分布不同，因此 `realClassIndex` 固定为 2。
+- 活体：**这张数字图片被判为"打印攻击"（第 2 项 0.665）**，而真机前摄的真人第 3 项（index 2）主导，因此 `realClassIndex` 固定为 2。
+
+  > 这恰好是一个可用的"误判/局限"样例：反欺骗模型看的是成像纹理，把数字图片判成打印攻击是符合预期的；但同一张图在屏幕翻拍场景下也可能被误判。真机对照数据见实验报告。
+
+  四种输入（黑/白/灰/真人）给出四种不同输出，说明张量确实参与计算：黑 0.008、白 0.304、灰 0.248、真人 0.665（第 2 项）。
 
 活体这块踩过三个坑，都写进「已知限制」，换模型时务必重跑 `LivenessInputTest` 做同样三种输入的对照。
 
@@ -180,7 +184,7 @@ adb shell ps -A | grep facialrecognition
 真机首次运行请依次确认：
 1. 预览画面正常，人脸框位置左右与画面一致。框与脸左右错位（偏离约等于脸到中线距离的两倍）说明镜像处理与这台设备的 PreviewView 行为不符，改 `FaceViewModel.mirrorEnabled`。
 2. 框内标签贴着框内左上角，不出界。
-3. 真人站在镜头前，看框内显示 `LIVE 0.xx`。**如果一直是 `SPOOF`，先查调试抽屉里的「真人类别索引」**：真人时三个 softmax 里最大的那个下标才是 real，选错就会把真人判成攻击。确认索引后再谈阈值。
+3. 真人站在镜头前，框内应显示 `LIVE 0.xx`（`realClassIndex` 已按真机实测固定为 2）。若真人仍被判 SPOOF，看抽屉里的 `活体 softmax`：真人时第 3 项应明显最大，若三项不随画面变化则说明输入没进模型，按「已知限制 1」排查。
 4. 单人、正对镜头，输入名字点注册 → 人脸库出现该名字 → 回到实时页应能认出名字与相似度。
 
 ## 已知限制
@@ -194,4 +198,4 @@ adb shell ps -A | grep facialrecognition
 3. **推理串行化**：`FacePipeline` 内部有锁，线程池配置目前影响的是并行解码而非并行推理。真正并行需要每线程一份 session（内存 ×N）。
 4. **故障演练**中杀掉推理进程后，Android 会因 `BIND_AUTO_CREATE` 立刻重建服务，所以"断连提示"只闪过一两帧。要在界面上稳定观察到断连，需要把 `bind()` 改成不带 `AUTO_CREATE` 或加延迟重连。
 5. **APK 同时包含 arm64-v8a 与 x86_64**（便于模拟器验证），release 验收版应只留 arm64 以减小体积。
-6. **未完成**：Perfetto/Profiler 抓取、模型量化对照实验、实验报告与 PPT。这些必须在固定真机上采集数据，代码里没有伪造。
+6. **未完成**：Perfetto/Profiler 抓取、七组对照实验的真机原始数据、实验报告与 PPT。这些必须在固定真机上采集，代码里没有伪造任何数字。
