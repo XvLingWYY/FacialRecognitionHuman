@@ -73,9 +73,12 @@ fun CameraPreview(
 
         val analysisExecutor: ExecutorService =
             Executors.newSingleThreadExecutor { runnable -> Thread(runnable, "camera-analysis") }
+        // 名字要能区分出是第几个 worker，否则 /proc 里全是同名，抽屉看不出谁在跑；
+        // 又必须短于 15 字符，Linux 的 comm 字段会截断
+        val workerSeq = java.util.concurrent.atomic.AtomicInteger(0)
         val worker: ExecutorService =
             Executors.newFixedThreadPool(threadCountState.value) { runnable ->
-                Thread(runnable, "inference-worker")
+                Thread(runnable, "inference-w${workerSeq.incrementAndGet()}")
             }
 
         var provider: ProcessCameraProvider? = null

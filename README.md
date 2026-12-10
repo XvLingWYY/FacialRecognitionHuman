@@ -59,14 +59,14 @@ export JAVA_HOME="D:/Program Files/Android/Android Studio/jbr"
 | 要求 | 代码位置 |
 |---|---|
 | 双进程 + Binder IPC | `ipc/InferenceService.kt`（`android:process=":inference"`）、`ipc/IFaceInference.aidl`、`ipc/InferenceClient.kt` |
-| 线程分工 | `camera/CameraPreview.kt`（`camera-analysis` / `inference-worker-N`）、`camera/FaceAnalyzer.kt`；抽屉里可切 1/2/4 线程 |
+| 线程分工 | `camera/CameraPreview.kt`（`camera-analysis` / `inference-w1`…）；抽屉「资源」里能逐个看到线程名与 CPU 占比 |
 | Semaphore 生产者—消费者 | `core/FramePermits.kt`（按帧计许可，满则丢帧，`finally` 必释放） |
 | 信号量动态状态 | 调试抽屉：许可可用/上限、在途任务、已处理帧、丢帧数 |
 | IPC 请求编号/时间/PID | `FaceReply.requestId / serverElapsedMs / serverPid` |
 | 故障隔离演练 | 调试抽屉「杀掉推理进程」→ 服务进程被系统重新拉起 → 客户端自动重连。注意断连提示只闪一两帧，原因见「已知限制 4」 |
 | 单/双进程对比 | 调试抽屉「双进程模式」开关；切双进程时主进程主动释放 session |
 | I/O 事件链 | 三段独立计时：帧到达→拿到许可、许可→worker 开始、推理本体；抽屉「I/O 事件链」展示 |
-| 资源指标 | 抽屉「资源」：Java 堆、进程 PSS、本线程累计 CPU |
+| 资源指标 | 抽屉「资源」：**进程 CPU%**（读 `/proc/self/task/*/stat` 差分）、每个活跃线程的 CPU%、Java 堆、进程 PSS |
 | 知情同意 | 实时页注册区下方固定提示：特征仅存本机、只录本人或已授权人脸 |
 
 ## 架构
@@ -195,7 +195,7 @@ adb shell ps -A | grep facialrecognition
    - 图格式：torch 新导出器（opset 18）产出的图在 ORT 1.20 上也会退化成常数；用 `dynamo=False` 重新导出成 opset 11 正常。
    - 排查方法：`LivenessInputTest` 用黑/白/灰/真人四种输入跑一遍，输出必须互不相同，否则就是上面三条之一。
 2. **双进程逐帧走 JPEG q70**（约 40KB），是为了避开 Binder 1MB 事务上限；整幅 RGBA 是 1.2MB 会抛 `TransactionTooLargeException`。压缩开销计入端到端延迟。
-3. **推理串行化**：`FacePipeline` 内部有锁，线程池配置目前影响的是并行解码而非并行推理。真正并行需要每线程一份 session（内存 ×N）。
+3. **推理串行化**：`FacePipeline` 内部有锁，线程池配置目前影响的是并行解码/旋转而非并行推理。真正并行需要每线程一份 session（内存 ×N）。这也是「线程数 1/2/4 时 FPS 基本不变」的原因 —— 抽屉「资源」里能看到两个 worker 各占 70~80% CPU 却在抢同一把锁。
 4. **故障演练**中杀掉推理进程后，Android 会因 `BIND_AUTO_CREATE` 立刻重建服务，所以"断连提示"只闪过一两帧。要在界面上稳定观察到断连，需要把 `bind()` 改成不带 `AUTO_CREATE` 或加延迟重连。
 5. **APK 同时包含 arm64-v8a 与 x86_64**（便于模拟器验证），release 验收版应只留 arm64 以减小体积。
 6. **未完成**：Perfetto/Profiler 抓取、七组对照实验的真机原始数据、实验报告与 PPT。这些必须在固定真机上采集，代码里没有伪造任何数字。

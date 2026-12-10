@@ -60,6 +60,10 @@ fun DebugSheet(
     var heapMaxMb by remember { mutableStateOf(0L) }
     var pssMb by remember { mutableStateOf(0L) }
     var uiCpuMs by remember { mutableStateOf(0L) }
+    val cpuMeter = remember { com.example.facialrecognitionhuman.core.CpuMeter() }
+    var cpuPercent by remember { mutableStateOf(0f) }
+    var cpuThreads by remember { mutableStateOf<List<com.example.facialrecognitionhuman.core.CpuMeter.ThreadUsage>>(emptyList()) }
+    var coreCount by remember { mutableStateOf(0) }
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -78,6 +82,11 @@ fun DebugSheet(
                 android.os.Debug.getMemoryInfo(info)
                 pssMb = info.totalPss / 1024L
                 uiCpuMs = android.os.Debug.threadCpuTimeNanos() / 1_000_000
+
+                val cpu = cpuMeter.sample()
+                cpuPercent = cpu.processPercent
+                cpuThreads = cpu.threads
+                coreCount = cpu.coreCount
             }
             delay(300)
         }
@@ -146,7 +155,18 @@ fun DebugSheet(
             SectionTitle("资源")
             InfoRow("Java 堆 已用/上限", "$heapUsedMb / $heapMaxMb MB")
             InfoRow("进程 PSS", "$pssMb MB")
-            InfoRow("本线程累计 CPU", "$uiCpuMs ms")
+            InfoRow(
+                "进程 CPU",
+                if (cpuPercent <= 0f) "采集中…"
+                else "%.0f%%（%.1f 核 / %d 核）".format(cpuPercent, cpuPercent / 100f, coreCount),
+            )
+            uiCpuMs.let { InfoRow("主线程累计 CPU", "$it ms") }
+            if (cpuThreads.isNotEmpty()) {
+                InfoRow("活跃线程（近 0.8s）", "")
+                cpuThreads.take(6).forEach { t ->
+                    InfoRow("  ${t.name}#${t.tid}", "%.0f%%".format(t.percent))
+                }
+            }
 
             SectionTitle("阶段耗时")
             InfoRow("检测", "${snapshot.detectMs} ms")
