@@ -193,12 +193,14 @@ fun DebugSheet(
                 listOf(640, 320).forEach { size ->
                     FilterChip(
                         selected = state.detectInputSize == size,
+                        // 双进程时检测模型在 :inference 里，主进程这个开关改不到它
+                        enabled = !state.dualProcess,
                         onClick = { state.updateDetectInputSize(size) },
                         label = { Text("检测 $size", fontSize = 12.sp) },
                     )
                 }
                 Text(
-                    "当前 ${state.detectInputSize}",
+                    if (state.dualProcess) "双进程下不可调" else "当前 ${state.detectInputSize}",
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

@@ -69,12 +69,17 @@ class RemoteFrameProcessor(private val client: InferenceClient) : FrameProcessor
 
         val w = rotated.width.toFloat().coerceAtLeast(1f)
         val h = rotated.height.toFloat().coerceAtLeast(1f)
-        return reply.faces.map { p ->
-            FaceInference(
-                box = RectF(p.left * w, p.top * h, p.right * w, p.bottom * h),
-                landmarks = FloatArray(10) {
-                    if (it % 2 == 0) p.landmarks[it] * w else p.landmarks[it] * h
-                },
+        // faces / landmarks 在反序列化后都可能是 null（异常路径或版本不匹配），
+        // 直接索引会整帧崩掉，这里先过滤掉不完整的回包
+        return (reply.faces ?: emptyArray())
+            .filter { it != null && (it.landmarks?.size ?: 0) >= 10 }
+            .map { p ->
+                val lm = p.landmarks!!
+                FaceInference(
+                    box = RectF(p.left * w, p.top * h, p.right * w, p.bottom * h),
+                    landmarks = FloatArray(10) {
+                        if (it % 2 == 0) lm[it] * w else lm[it] * h
+                    },
                 detectScore = p.detectScore,
                 aligned = null,
                 embedding = null,

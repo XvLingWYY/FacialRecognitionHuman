@@ -59,6 +59,9 @@ class FaceAnalyzer(
     private val bytePool = ArrayDeque<ByteArray>()
     private val poolLock = Any()
 
+    /** 保护 tracker / stabilizer 这两个非线程安全的状态容器。 */
+    private val stateLock = Any()
+
     private fun acquireInts(size: Int): IntArray = synchronized(poolLock) {
         while (pixelPool.isNotEmpty()) {
             val arr = pixelPool.removeLast()
@@ -159,35 +162,42 @@ class FaceAnalyzer(
         val inferences = processor.process(rotated, seq, templates(), timing)
         val inferMs = (System.nanoTime() - inferStart) / 1_000_000
 
-        val centers = inferences.map {
-            Offset(it.box.centerX() / rotW, it.box.centerY() / rotH)
-        }
-        val trackIds = tracker.assign(centers)
-        stabilizer.prune(trackIds.toSet())
-
         val isMirror = mirror()
         val threshold = liveThreshold()
-        val hits = inferences.mapIndexed { index, inf ->
-            val trackId = trackIds[index]
-            val liveOk = stabilizer.stabilize(trackId, inf.liveScore >= threshold)
-            FaceHit(
-                trackId = trackId,
-                box = FaceGeometry.rotatedRectToNormalized(inf.box, rotW, rotH, isMirror),
-                landmarks = (0 until 5).map { p ->
-                    FaceGeometry.rotatedPointToNormalized(
-                        inf.landmarks[p * 2],
-                        inf.landmarks[p * 2 + 1],
-                        rotW,
-                        rotH,
-                        isMirror,
-                    )
-                },
-                detectScore = inf.detectScore,
-                name = if (liveOk) inf.name else null,
-                similarity = if (liveOk) inf.similarity else 0f,
-                livenessOk = liveOk,
-                livenessScore = inf.liveScore,
-            )
+
+        // tracker 与 stabilizer 内部是普通 HashMap / 可变 List，不是线程安全的。
+        // worker 是固定大小线程池、permits 又允许 2 帧同时在途，两帧会同时走到这里
+        // （FacePipeline 内部虽有锁，但跟踪与防抖都在锁外），并发访问会数据错乱。
+        // 这里把这两步串行化；pipeline 本身已串行，所以不额外损失吞吐。
+        val hits = synchronized(stateLock) {
+            val centers = inferences.map {
+                Offset(it.box.centerX() / rotW, it.box.centerY() / rotH)
+            }
+            val trackIds = tracker.assign(centers)
+            stabilizer.prune(trackIds.toSet())
+
+            inferences.mapIndexed { index, inf ->
+                val trackId = trackIds[index]
+                val liveOk = stabilizer.stabilize(trackId, inf.liveScore >= threshold)
+                FaceHit(
+                    trackId = trackId,
+                    box = FaceGeometry.rotatedRectToNormalized(inf.box, rotW, rotH, isMirror),
+                    landmarks = (0 until 5).map { p ->
+                        FaceGeometry.rotatedPointToNormalized(
+                            inf.landmarks[p * 2],
+                            inf.landmarks[p * 2 + 1],
+                            rotW,
+                            rotH,
+                            isMirror,
+                        )
+                    },
+                    detectScore = inf.detectScore,
+                    name = if (liveOk) inf.name else null,
+                    similarity = if (liveOk) inf.similarity else 0f,
+                    livenessOk = liveOk,
+                    livenessScore = inf.liveScore,
+                )
+            }
         }
 
         val e2eMs = (System.nanoTime() - arriveNanos) / 1_000_000

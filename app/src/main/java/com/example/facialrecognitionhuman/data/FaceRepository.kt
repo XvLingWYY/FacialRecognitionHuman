@@ -40,11 +40,17 @@ class FaceRepository private constructor(private val context: Context) {
         _templates.value = decode(prefs[key])
     }
 
-    /** 同 id 视为更新；同名重复注册由上层先判断再决定是否调用。 */
+    /**
+     * 写入一条模板。
+     *
+     * 按 **id 或 name** 去重：name 是身份标识，同名视为同一人重新录入。
+     * 只按 id 去重是错的 —— FaceTemplate 的 id 每次注册都新生成 UUID，
+     * 同名再注册会变成两条记录，而界面上提示的是"已覆盖"。
+     */
     suspend fun upsert(template: FaceTemplate) {
         context.faceDataStore.edit { prefs ->
             val next = decode(prefs[key])
-                .filterNot { it.id == template.id }
+                .filterNot { it.id == template.id || it.name == template.name }
                 .plus(template)
             prefs[key] = json.encodeToString(listSerializer, next)
             publish(next)

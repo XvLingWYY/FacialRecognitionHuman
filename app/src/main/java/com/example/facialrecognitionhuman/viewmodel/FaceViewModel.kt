@@ -158,7 +158,7 @@ class FaceViewModel(application: Application) : AndroidViewModel(application) {
 
     fun disableDualProcess() {
         if (!dualProcess) return
-        client?.unbind()
+        client?.close()
         client = null
         remoteProcessor = null
         dualProcess = false
@@ -209,7 +209,7 @@ class FaceViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
-        runCatching { client?.unbind() }
+        runCatching { client?.close() }
         val toClose = pipeline
         pipeline = null
         localProcessor = null

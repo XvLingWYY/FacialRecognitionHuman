@@ -92,6 +92,8 @@ class InferenceClient(private val context: Context) {
             val reply = future.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
             val ms = (System.nanoTime() - t0) / 1_000_000
             ipcCalls += 1
+            // 调用成功即说明链路可用：失败时把 connected 置过 false，这里要能自愈
+            connected = true
             ipcLastMs = ms
             ipcAvgMs = if (ipcCalls == 1L) ms else (ipcAvgMs * (ipcCalls - 1) + ms) / ipcCalls
             reply
@@ -154,5 +156,17 @@ class InferenceClient(private val context: Context) {
         unbind()
         ipcFailures = 0
         bind()
+    }
+
+    /**
+     * 彻底释放：解绑并关掉调用线程池。
+     *
+     * 之前只 unbind 不关线程池，每次「单进程→双进程」都会新建一个 InferenceClient，
+     * 切 N 次就留下 N 个 ipc-call 线程。另外这个池只有一条线程，一旦某次 Binder
+     * 调用卡死（Binder 不响应中断，cancel 也救不回来），后续所有请求都会排队超时。
+     */
+    fun close() {
+        unbind()
+        runCatching { callExecutor.shutdownNow() }
     }
 }
