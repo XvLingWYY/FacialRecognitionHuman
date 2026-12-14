@@ -5,10 +5,12 @@
     <!-- 只支持前置摄像头：没有前摄的设备不提供安装 -->
     <uses-feature android:name="android.hardware.camera.front" android:required="true" />
 
+    <!--
+        allowBackup 必须为 false：DataStore 里存的是人脸特征向量，
+        开启自动备份会把它同步到云端，与"特征只保存在本机、不上传"的承诺冲突。
+    -->
     <application
-        android:allowBackup="true"
-        android:dataExtractionRules="@xml/data_extraction_rules"
-        android:fullBackupContent="@xml/backup_rules"
+        android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"

@@ -52,7 +52,10 @@ export JAVA_HOME="D:/Program Files/Android/Android Studio/jbr"
   → UI 只渲染（Canvas 画框 + 关键点 + 框内标签）
 ```
 
-活体排在识别之前：攻击画面不进入识别，既省一次推理，也避免把攻击样本写进模板库。
+活体排在识别之前（先裁块判活体，再对齐提特征），但**活体的结论不切断识别**：
+识别始终执行，活体只决定「是否显示名字」与「是否允许注册」。这样做是因为活体分数逐帧会抖，
+逐帧门控会让真人遇到反光/逆光就丢名字；攻击帧的阻断放在 UI 与注册闸口，不靠少跑一次推理。
+代价是攻击帧也会多跑一次 512 维推理，约 12 ms，占端到端 2.7%。
 
 ## 操作系统机制落点（答辩对照）
 
@@ -62,12 +65,14 @@ export JAVA_HOME="D:/Program Files/Android/Android Studio/jbr"
 | 线程分工 | `camera/CameraPreview.kt`（`camera-analysis` / `inference-w1`…）；抽屉「资源」里能逐个看到线程名与 CPU 占比 |
 | Semaphore 生产者—消费者 | `core/FramePermits.kt`（按帧计许可，满则丢帧，`finally` 必释放） |
 | 信号量动态状态 | 调试抽屉：许可可用/上限、在途任务、已处理帧、丢帧数 |
-| IPC 请求编号/时间/PID | `FaceReply.requestId / serverElapsedMs / serverPid` |
-| 故障隔离演练 | 调试抽屉「杀掉推理进程」→ 服务进程被系统重新拉起 → 客户端自动重连。注意断连提示只闪一两帧，原因见「已知限制 4」 |
+| IPC 请求编号/时间/PID/异常 | `FaceReply.requestId / clientSendMs / serverRecvMs / serverElapsedMs / serverPid / errorCode` |
+| IPC 时延四段分解 | 抽屉「进程与 IPC」：本地排队 / 去程 / 服务端推理 / 回程，四项相加 ≈ 总时延 |
+| 异常状态 | 抽屉「服务端异常 / 最近错误码」：`0 正常 / 1 解码失败 / 2 推理异常`，与「没有人脸」分开计数 |
+| 故障隔离演练 | 抽屉「杀掉推理进程」；实现 `onServiceDisconnected` + `onBindingDied` + `onNullBinding`，断连次数可数 |
 | 单/双进程对比 | 调试抽屉「双进程模式」开关；切双进程时主进程主动释放 session |
 | I/O 事件链 | 三段独立计时：帧到达→拿到许可、许可→worker 开始、推理本体；抽屉「I/O 事件链」展示 |
-| 资源指标 | 抽屉「资源」：**进程 CPU%**（读 `/proc/self/task/*/stat` 差分）、每个活跃线程的 CPU%、Java 堆、进程 PSS |
-| 知情同意 | 实时页注册区下方固定提示：特征仅存本机、只录本人或已授权人脸 |
+| 资源指标 | 抽屉「资源」：主进程与 `:inference` 各自的 PSS、CPU%（读 `/proc/<pid>/task/*/stat` 差分）及活跃线程 CPU%，双进程时另有合计 |
+| 知情同意 | 实时页注册区下方固定提示：特征仅存本机、只录本人或已授权人脸；`allowBackup=false`，特征不进云备份 |
 
 ## 架构
 
@@ -148,19 +153,20 @@ inputSize 320: faces=1  17ms      ← 约 3 倍，未丢脸
 detect: faces=1  detectMs=58  liveMs=6  recMs=9
 face[0] box=(207.1, 186.5, 356.2, 392.2)  score=0.8097
         5 关键点 = (269.5,269.4)(334.2,271.5)(313.0,318.6)(270.6,346.3)(319.1,347.9)
-self-match: name=self  sim=1.0000006
-softmax=[0.2461, 0.6652, 0.0887]   realClassIndex=2 → liveScore=0.0887
+self-match: name=self  sim≈1.000
+softmax=[0.0001, 0.8731, 0.1268]   realClassIndex=2 → liveScore=0.127
 ```
 
 - SCRFD 解码与 NMS 正确：单人图 NMS 后恰好 1 张脸，置信度 0.81，5 点落位合理。
-- EdgeFace 正确：同一张脸与自己的模板余弦相似度 1.000，注册→匹配链路闭环。
-- 活体：**这张数字图片被判为"打印攻击"（第 2 项 0.665）**，而真机前摄的真人第 3 项（index 2）主导，因此 `realClassIndex` 固定为 2。
+- 识别：同一张脸与自己的模板余弦≈1.00，**但自匹配为 1.0 并不能证明特征可用** —— 特征退化成常数时它同样是 1.0。
+  真正的判据是新增的 `embeddingMustDependOnInput`：人脸与纯白图的余弦必须 < 0.5（实测 0.11）。
+- 活体：**这张数字图片被判为"打印攻击"（第 2 项 0.873）**，而真机前摄的真人第 3 项（index 2）主导，因此 `realClassIndex` 固定为 2。
 
-  > 这恰好是一个可用的"误判/局限"样例：反欺骗模型看的是成像纹理，把数字图片判成打印攻击是符合预期的；但同一张图在屏幕翻拍场景下也可能被误判。真机对照数据见实验报告。
+  > 这恰好是一个可用的"误判/局限"样例：反欺骗模型看的是成像纹理，把数字图片判成打印攻击是符合预期的；但同一张图在屏幕翻拍场景下也可能被误判。
 
-  四种输入（黑/白/灰/真人）给出四种不同输出，说明张量确实参与计算：黑 0.008、白 0.304、灰 0.248、真人 0.665（第 2 项）。
+  四种输入（黑/白/灰/真人）给出四种不同输出，说明张量确实参与计算：黑 0.008、白 0.304、灰 0.248、真人 0.873（第 2 项）。
 
-活体这块踩过三个坑，都写进「已知限制」，换模型时务必重跑 `LivenessInputTest` 做同样三种输入的对照。
+活体这块踩过三个坑，识别模型还有一个二次归一化的坑，都写进「已知限制」，换模型时务必重跑 `LivenessInputTest` 与 `embeddingMustDependOnInput`。
 
 双进程（`/proc` 实测）：
 
@@ -168,8 +174,10 @@ softmax=[0.2461, 0.6652, 0.0887]   realClassIndex=2 → liveScore=0.0887
 主进程   pid 20879  com.example.facialrecognitionhuman
 推理进程 pid 21001  com.example.facialrecognitionhuman:inference
 状态条：双进程 · pid 21001 · 端到端 116~129ms · 检测 53~65ms
-杀掉推理进程后 → 系统重新拉起 21085，客户端自动重连，预览不中断
+杀掉推理进程后 → 断连次数 +1 → 系统重新拉起 21085 → 客户端 onBindingDied/onServiceConnected 自动重连
 ```
+
+抽屉里能同时看到主进程与 `:inference` 的 PSS、CPU% 与合计值 —— 单看主进程会漏掉模型占的那一份内存。
 
 ## 如何验证
 
@@ -194,8 +202,15 @@ adb shell ps -A | grep facialrecognition
    - 缓冲区：ORT 1.20 的 `createTensor(env, FloatBuffer, shape)` **读不到 `allocateDirect` 的 buffer**，会静默送 0 进模型。必须用 `FloatBuffer.allocate()` 堆内存。
    - 图格式：torch 新导出器（opset 18）产出的图在 ORT 1.20 上也会退化成常数；用 `dynamo=False` 重新导出成 opset 11 正常。
    - 排查方法：`LivenessInputTest` 用黑/白/灰/真人四种输入跑一遍，输出必须互不相同，否则就是上面三条之一。
-2. **双进程逐帧走 JPEG q70**（约 40KB），是为了避开 Binder 1MB 事务上限；整幅 RGBA 是 1.2MB 会抛 `TransactionTooLargeException`。压缩开销计入端到端延迟。
-3. **推理串行化**：`FacePipeline` 内部有锁，线程池配置目前影响的是并行解码/旋转而非并行推理。真正并行需要每线程一份 session（内存 ×N）。这也是「线程数 1/2/4 时 FPS 基本不变」的原因 —— 抽屉「资源」里能看到两个 worker 各占 70~80% CPU 却在抢同一把锁。
-4. **故障演练**中杀掉推理进程后，Android 会因 `BIND_AUTO_CREATE` 立刻重建服务，所以"断连提示"只闪过一两帧。要在界面上稳定观察到断连，需要把 `bind()` 改成不带 `AUTO_CREATE` 或加延迟重连。
-5. **APK 同时包含 arm64-v8a 与 x86_64**（便于模拟器验证），release 验收版应只留 arm64 以减小体积。
-6. **未完成**：Perfetto/Profiler 抓取、七组对照实验的真机原始数据、实验报告与 PPT。这些必须在固定真机上采集，代码里没有伪造任何数字。
+2. **识别模型的二次归一化**：`edgeface_s.onnx` 图首自带 `Sub(127.5)` 与 `Div(127.5)`，
+   所以外部必须送 **0-255 原始像素 + BGR**。若再按训练脚本做一次 `(x-127.5)/127.5`，
+   所有输入会被压成近似同一个向量 —— 不同人余弦 0.98、纯白图 0.99，等于"谁都能认成谁"。
+   危险之处在于**自匹配仍然恒为 1.0**，只有拿"无关图像"做反例才能发现；
+   现在由 `embeddingMustDependOnInput` 钉住（人脸 vs 纯白图必须 < 0.5）。
+3. **双进程逐帧走 JPEG q70**（约 40KB），是为了避开 Binder 1MB 事务上限；整幅 RGBA 是 1.2MB 会抛 `TransactionTooLargeException`。压缩开销计入端到端延迟。
+4. **推理串行化**：`FacePipeline` 内部有锁，线程池配置目前影响的是并行解码/旋转而非并行推理。真正并行需要每线程一份 session（内存 ×N）。这也是「线程数 1/2/4 时 FPS 基本不变」的原因 —— 抽屉「资源」里能看到两个 worker 各占 70~80% CPU 却在抢同一把锁。
+5. **故障演练**中杀掉推理进程后，Android 会因 `BIND_AUTO_CREATE` 立刻重建服务，所以状态条上的"服务已断开"只闪一两帧。
+   要看稳定的证据请读抽屉里的**断连次数**（`onServiceDisconnected` / `onBindingDied` 各计一次），它不受重连速度影响。
+6. **限流开关只有 2 帧与 16 帧两档**，16 帧不是"无限流"，只是把排队拉长到能看出延迟上升；放宽时 IPC 超时同步从 2s 调到 8s，否则测到的是超时而不是排队。
+7. **APK 同时包含 arm64-v8a 与 x86_64**（便于模拟器验证），release 验收版应只留 arm64 以减小体积。
+8. **未完成**：Perfetto/Profiler 抓取、各对照实验的真机原始数据。这些必须在固定真机上采集，代码里没有伪造任何数字。

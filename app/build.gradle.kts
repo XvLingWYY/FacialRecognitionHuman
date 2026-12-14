@@ -1,5 +1,3 @@
-import org.gradle.internal.impldep.kotlinx.serialization.Serializable
-
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)

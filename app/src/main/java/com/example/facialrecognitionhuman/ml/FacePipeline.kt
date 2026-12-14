@@ -31,8 +31,8 @@ class StageTiming(
  * 也避免把攻击画面写进模板库。
  *
  * 线程安全：ORT session 本身可并发 run，但这里的预处理缓冲是共享的，所以在
- * [analyze] 上串行化。线程数对比实验见 AppState 的 inferenceThreads，
- * 真正并行需要每线程一份 session（内存 ×N），留到第 5 周接 IPC 后做。
+ * [analyze] 上串行化。线程池规模因此只影响并行解码/旋转，不影响推理本体 ——
+ * 「线程数 1/2/4 时 FPS 基本不变」就是这个原因，真正并行需要每线程一份 session（内存 ×N）。
  */
 class FacePipeline(
     private val detector: ScrfdDetector,
