@@ -5,16 +5,28 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.os.IBinder
+import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.example.facialrecognitionhuman.data.model.FaceTemplate
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 主进程侧的 Binder 客户端。
  *
- * 记录 IPC 请求次数、平均时延、失败次数和服务 PID —— 状态页直接展示这些数字，
- * 也是"单进程 vs 双进程"对照实验的数据来源。
+ * 除了请求次数和平均时延，还把 **一次 IPC 拆成四段**，回答「644ms 里传输占多少」：
+ *
+ * ```
+ * submit ──①本地排队──▶ dispatch ──②去程──▶ 服务端收到 ──③推理──▶ 服务端返回 ──④回程──▶ 客户端
+ * ```
+ *
+ * ①②④ 都是 IPC 本身的开销（其中 ① 是本进程单线程调用队列），③ 是模型推理，
+ * 两者混在一起看就会把推理时间误读成通信开销。
+ *
+ * 时间基准统一用 `SystemClock.elapsedRealtime()`：它是设备启动以来的毫秒数，
+ * 同一台设备上所有进程共用，跨进程相减才有意义。
  */
 class InferenceClient(private val context: Context) {
 
@@ -36,30 +48,84 @@ class InferenceClient(private val context: Context) {
     var ipcTimeouts by mutableStateOf(0L)
         private set
 
+    /** 服务端主动报的异常次数与最近一次错误码（0 正常）。 */
+    var remoteErrors by mutableStateOf(0L)
+        private set
+    var lastRemoteError by mutableStateOf(0)
+        private set
+
+    /** 断连次数：包含进程被杀（onServiceDisconnected）与绑定失效（onBindingDied）。 */
+    var disconnects by mutableStateOf(0L)
+        private set
+
+    /** 最近一次 IPC 的四段分解，单位 ms，四项之和 ≈ [ipcLastMs]。 */
+    var lastQueueMs by mutableStateOf(0L)
+        private set
+    var lastOutMs by mutableStateOf(0L)
+        private set
+    var lastServerMs by mutableStateOf(0L)
+        private set
+    var lastBackMs by mutableStateOf(0L)
+        private set
+
     /** Binder 是同步调用，没法直接设超时，所以放到可取消的 Future 里等。 */
     private val callExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread(r, "ipc-call")
     }
-    private val timeoutMs = 2000L
+
+    /**
+     * 超时。默认 2s；把在途任务放宽到 16 帧时排队会顶到 2s 以上，
+     * 必须同步放宽，否则每一次请求都超时，对照实验只能测到错误。
+     */
+    @Volatile
+    private var timeoutMs = 2000L
 
     private var bound = false
     private var lastTemplateSignature: String = ""
 
+    /** 用户主动要连（不是在断开过程中），用于决定 onBindingDied 后是否自动重连。 */
+    @Volatile
+    private var shouldStayBound = false
+
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             binder = IFaceInference.Stub.asInterface(service)
-            bound = true
             connected = true
             serverPid = runCatching { binder?.serverPid() ?: 0 }.getOrDefault(0)
             lastTemplateSignature = ""
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
-            // 推理进程被杀或崩溃会走到这里
+            // 推理进程被杀或崩溃会走到这里（binder 线程回调）
             binder = null
             connected = false
             serverPid = 0
             lastTemplateSignature = ""
+            disconnects += 1
+        }
+
+        /**
+         * 绑定对象失效但进程还在（例如服务被替换、应用被强制停止后重启）。
+         * 这时旧连接不可再用，必须重新 bindService；BIND_AUTO_CREATE 只保证拉起进程，
+         * 不会自动修复已失效的绑定 —— 不实现这个回调，界面会永久停在「已断开」。
+         */
+        override fun onBindingDied(name: ComponentName?) {
+            binder = null
+            connected = false
+            serverPid = 0
+            lastTemplateSignature = ""
+            bound = false
+            disconnects += 1
+            if (shouldStayBound) bind()
+        }
+
+        /** 服务在 bind 时直接返回 null（onBind 返回 null），属于配置错误。 */
+        override fun onNullBinding(name: ComponentName?) {
+            binder = null
+            connected = false
+            serverPid = 0
+            bound = false
+            ipcFailures += 1
         }
     }
 
@@ -69,10 +135,12 @@ class InferenceClient(private val context: Context) {
         runCatching {
             context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
             bound = true
+            shouldStayBound = true
         }
     }
 
     fun unbind() {
+        shouldStayBound = false
         if (!bound) return
         runCatching { context.unbindService(connection) }
         bound = false
@@ -82,20 +150,44 @@ class InferenceClient(private val context: Context) {
         lastTemplateSignature = ""
     }
 
+    fun setTimeoutMs(ms: Long) {
+        timeoutMs = ms
+    }
+
     fun infer(jpeg: ByteArray, width: Int, height: Int, rotation: Int, seq: Long): FaceReply? {
         val b = binder ?: return null
-        val t0 = System.nanoTime()
+        val submitMs = SystemClock.elapsedRealtime()
+        val dispatchMs = AtomicLong(0L)
         val future = callExecutor.submit<FaceReply?> {
-            b.infer(jpeg, width, height, rotation, seq)
+            // 真正开始执行（离开本地队列）的时刻
+            dispatchMs.set(SystemClock.elapsedRealtime())
+            b.infer(jpeg, width, height, rotation, seq, submitMs)
         }
         return try {
-            val reply = future.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
-            val ms = (System.nanoTime() - t0) / 1_000_000
+            val reply = future.get(timeoutMs, TimeUnit.MILLISECONDS)
+            val doneMs = SystemClock.elapsedRealtime()
+            val rtt = doneMs - submitMs
+
             ipcCalls += 1
-            // 调用成功即说明链路可用：失败时把 connected 置过 false，这里要能自愈
             connected = true
-            ipcLastMs = ms
-            ipcAvgMs = if (ipcCalls == 1L) ms else (ipcAvgMs * (ipcCalls - 1) + ms) / ipcCalls
+            ipcLastMs = rtt
+            ipcAvgMs = if (ipcCalls == 1L) rtt else (ipcAvgMs * (ipcCalls - 1) + rtt) / ipcCalls
+
+            val dispatch = dispatchMs.get().takeIf { it > 0L } ?: submitMs
+            val out = (reply.serverRecvMs - dispatch).coerceAtLeast(0L)
+            val server = reply.serverElapsedMs.coerceAtLeast(0L)
+            lastQueueMs = (dispatch - submitMs).coerceAtLeast(0L)
+            lastOutMs = out
+            lastServerMs = server
+            // 回程 = 总耗时 - 已知三段；服务端没回填时间戳时会算偏大，这里不掩饰
+            lastBackMs = (rtt - lastQueueMs - out - server).coerceAtLeast(0L)
+
+            if (reply.errorCode != FaceReply.OK) {
+                // 服务端活着但这一帧处理失败：不是 IPC 故障，单独计数，
+                // 否则「没人脸」和「服务崩了」会混成同一个数字
+                remoteErrors += 1
+                lastRemoteError = reply.errorCode
+            }
             reply
         } catch (t: java.util.concurrent.TimeoutException) {
             // 服务端卡死或进程假死：放弃这一帧，计入超时
@@ -161,7 +253,7 @@ class InferenceClient(private val context: Context) {
     /**
      * 彻底释放：解绑并关掉调用线程池。
      *
-     * 之前只 unbind 不关线程池，每次「单进程→双进程」都会新建一个 InferenceClient，
+     * 只 unbind 不关线程池的话，每次「单进程→双进程」都会新建一个 InferenceClient，
      * 切 N 次就留下 N 个 ipc-call 线程。另外这个池只有一条线程，一旦某次 Binder
      * 调用卡死（Binder 不响应中断，cancel 也救不回来），后续所有请求都会排队超时。
      */

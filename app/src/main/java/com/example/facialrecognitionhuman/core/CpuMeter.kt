@@ -4,18 +4,19 @@ import android.os.SystemClock
 import java.io.File
 
 /**
- * 进程与各线程的 CPU 占用（口径：占满一个核 = 100%）。
+ * 指定进程及其各线程的 CPU 占用（口径：占满一个核 = 100%）。
  *
  * 为什么不用 `Debug.threadCpuTimeNanos()`：那玩意返回的是"当前线程从启动到现在的
  * 累计 CPU 毫秒"，不是占用率，而且只覆盖主线程。要回答"CPU 负载多少、4 个推理
  * 线程是不是在抢锁"，只能看每个线程的时间增量。
  *
- * 实现：遍历 `/proc/self/task/<tid>/stat` 取 utime+stime（单位 tick，USER_HZ=100
- * 即 10ms），两次采样差分得到该窗口内的占用率。同进程读自身 /proc 不需要任何权限。
+ * 实现：遍历 `/proc/<pid>/task/<tid>/stat` 取 utime+stime（单位 tick，USER_HZ=100
+ * 即 10ms），两次采样差分得到该窗口内的占用率。同 UID 的进程可以互读 /proc，
+ * 所以双进程时传 `:inference` 的 pid 也能采样 —— 这是"双进程 CPU"能对得上的前提。
  *
- * 注意线程名来自 `/proc/self/task/<tid>/comm`，内核会截断到 15 字符。
+ * 注意线程名来自 `/proc/<pid>/task/<tid>/comm`，内核会截断到 15 字符。
  */
-class CpuMeter {
+class CpuMeter(private val pid: Int = android.os.Process.myPid()) {
 
     data class ThreadUsage(val tid: Int, val name: String, val percent: Float)
 
@@ -34,6 +35,11 @@ class CpuMeter {
 
     /** 构造在 UI 线程上，记下主线程 tid：它的 comm 是包名，会被内核截断成半截。 */
     private val uiTid = android.os.Process.myTid()
+
+    /** 只有采样自身进程时才用 UI-main 这个别名；采别的进程时 tid 会撞车。 */
+    private val selfPid = android.os.Process.myPid()
+
+    private val taskDir = File("/proc/$pid/task")
 
     /** UI 是 300ms 轮询，这里做 800ms 节流：窗口太短时 tick 精度（10ms）会放大误差。 */
     @Synchronized
@@ -71,8 +77,7 @@ class CpuMeter {
 
     /** 所有线程的 utime+stime 之和，单位毫秒。 */
     private fun readThreadCpuMs(): Map<Int, Long> {
-        val dir = File("/proc/self/task")
-        val files = dir.listFiles() ?: return emptyMap()
+        val files = taskDir.listFiles() ?: return emptyMap()
         val map = HashMap<Int, Long>(files.size)
         for (entry in files) {
             val tid = entry.name.toIntOrNull() ?: continue
@@ -83,7 +88,7 @@ class CpuMeter {
     }
 
     /**
-     * 解析 /proc/self/task/<tid>/stat。
+     * 解析 /proc/<pid>/task/<tid>/stat。
      * 第二列是 `(comm)`，里面可能带空格和括号，所以从最后一个 ')' 之后再切字段。
      * comm 之后的字段序号：0=state … 11=utime、12=stime。
      */
@@ -99,10 +104,10 @@ class CpuMeter {
     }.getOrNull()
 
     private fun nameOf(tid: Int): String {
-        if (tid == uiTid) return "UI-main"
+        if (pid == selfPid && tid == uiTid) return "UI-main"
         nameCache[tid]?.let { return it }
         val name = runCatching {
-            File("/proc/self/task/$tid/comm").readText().trim()
+            File(taskDir, "$tid/comm").readText().trim()
         }.getOrNull()?.takeIf { it.isNotEmpty() } ?: "tid-$tid"
         // 线程会不断结束，缓存只保留最近的，避免无限增长
         if (nameCache.size > 64) nameCache.clear()

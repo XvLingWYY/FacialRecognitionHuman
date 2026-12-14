@@ -63,6 +63,10 @@ class RemoteFrameProcessor(private val client: InferenceClient) : FrameProcessor
         val reply = client.infer(jpeg, rotated.width, rotated.height, 0, seq)
             ?: return emptyList()
 
+        // 服务端活着但这一帧失败（解码/推理异常）：错误码已在客户端计数，
+        // 这里只需保证不把空结果当"画面里没人脸"混过去 —— 两者在抽屉里分开显示。
+        if (reply.errorCode != FaceReply.OK) return emptyList()
+
         timing.detect = reply.detectMs
         timing.live = reply.liveMs
         timing.recognize = reply.recognizeMs

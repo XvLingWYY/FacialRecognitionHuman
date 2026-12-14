@@ -28,8 +28,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * 推理服务状态。第一阶段推理还没拆进独立进程，这里如实标注"单进程"，
- * 不假装服务已连接 —— 第 5 周接上 AIDL 后这几个字段才有真实来源。
+ * 推理服务状态。
+ *
+ * 用于在切换单/双进程时给界面一个初值；运行期的实时连接状态、PID、IPC 计数
+ * 一律取自 [InferenceClient]，避免两份状态各说各话。
  */
 data class ServiceState(
     val mode: String = "单进程",
@@ -143,6 +145,7 @@ class FaceViewModel(application: Application) : AndroidViewModel(application) {
         client = c
         remoteProcessor = RemoteFrameProcessor(c)
         dualProcess = true
+        c.setTimeoutMs(if (permits.limit > 4) 8000L else 2000L)
         c.bind()
 
         // 释放主进程的 session，否则"双进程省内存"这个结论站不住
@@ -182,12 +185,20 @@ class FaceViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun changeInferenceThreads(count: Int) {
-        // 线程池在相机绑定期创建，改这里只影响下一次重建；真正的对照实验在第 5 周用配置切换。
+        // 线程池在相机绑定期创建，改这里只影响下一次重建（改线程数会重建相机绑定）
         inferenceThreads = count
     }
 
+    /**
+     * 调整在途任务上限。
+     *
+     * 2 帧是有界配置；16 帧是"宽松"配置，用来对照无限流时排队延迟与丢帧率的变化。
+     * 放宽时必须同步放宽 IPC 超时：16 帧排在单线程调用队列里，总等待会远超 2s，
+     * 不调就会把"排队"测成"超时"。
+     */
     fun setPermitLimit(limit: Int) {
         permits.setLimit(limit)
+        client?.setTimeoutMs(if (limit > 4) 8000L else 2000L)
     }
 
     fun updateLiveThreshold(value: Float) {

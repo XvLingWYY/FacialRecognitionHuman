@@ -33,16 +33,32 @@ class InferenceService : Service() {
             height: Int,
             rotation: Int,
             seq: Long,
+            clientSendMs: Long,
         ): FaceReply {
+            val recvMs = SystemClock.elapsedRealtime()
             val reply = FaceReply()
             reply.requestId = seq
             reply.serverPid = Process.myPid()
-            if (jpeg == null || jpeg.isEmpty()) return reply
+            reply.clientSendMs = clientSendMs
+            reply.serverRecvMs = recvMs
+
+            if (jpeg == null || jpeg.isEmpty()) {
+                reply.errorCode = FaceReply.ERR_DECODE
+                reply.errorMessage = "空帧"
+                return reply
+            }
 
             val begin = SystemClock.elapsedRealtime()
             val bitmap: Bitmap = try {
-                BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return reply
+                BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+                    ?: run {
+                        reply.errorCode = FaceReply.ERR_DECODE
+                        reply.errorMessage = "JPEG 解码返回 null"
+                        return reply
+                    }
             } catch (t: Throwable) {
+                reply.errorCode = FaceReply.ERR_DECODE
+                reply.errorMessage = t.javaClass.simpleName
                 return reply
             }
 
@@ -74,6 +90,8 @@ class InferenceService : Service() {
                 reply.serverElapsedMs = SystemClock.elapsedRealtime() - begin
                 reply
             } catch (t: Throwable) {
+                reply.errorCode = FaceReply.ERR_INFER
+                reply.errorMessage = t.javaClass.simpleName
                 reply.serverElapsedMs = SystemClock.elapsedRealtime() - begin
                 reply
             } finally {
