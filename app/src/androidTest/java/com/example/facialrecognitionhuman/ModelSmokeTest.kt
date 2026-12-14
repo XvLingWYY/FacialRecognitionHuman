@@ -13,6 +13,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import kotlin.math.abs
 
 /**
  * 三模型冒烟测试：用一张已知人脸图跑完整流水线，把真实数值打到 logcat。
@@ -100,20 +101,99 @@ class ModelSmokeTest {
         pipeline.close()
     }
 
+    /**
+     * 特征必须真的随输入变化。
+     *
+     * EdgeFace 的 onnx 图内部自带 (x-127.5)/127.5，外面再归一化一次会把所有输入压成
+     * 近似同一个向量：人脸与纯白图的余弦会到 0.99，而"自己匹配自己"仍然恒为 1.0 ——
+     * 只看自匹配永远发现不了，所以这里拿纯白图做反例。
+     */
     @Test
-    fun alignmentProduces112Square() {
+    fun embeddingMustDependOnInput() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val pipeline = ModelAssets.buildPipeline(ctx)
+        val faces = pipeline.analyze(loadFace(), emptyList())
+        assertTrue(faces.isNotEmpty())
+        val embedding = faces.first().embedding
+        assertTrue("应提取到 512 维特征", (embedding?.size ?: 0) == 512)
+
+        val embedder = com.example.facialrecognitionhuman.ml.EdgeFaceEmbedder(
+            ModelAssets.ensureFile(ctx, ModelAssets.EDGEFACE)
+        )
+        val white = Bitmap.createBitmap(112, 112, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(android.graphics.Color.WHITE)
+        }
+        val blank = embedder.embed(white)
+        assertTrue("纯白图也应产出一个向量，否则先查输入通路", (blank?.size ?: 0) == 512)
+
+        var dot = 0f
+        for (i in 0 until 512) dot += embedding!![i] * blank!![i]
+        Log.i(TAG, "人脸 vs 纯白图 余弦=$dot")
+        assertTrue(
+            "人脸与纯白图的余弦 $dot 过高，说明特征退化成常数 —— " +
+                "检查 EdgeFace 是否被二次归一化（图内已含 (x-127.5)/127.5）",
+            dot < 0.5f,
+        )
+
+        pipeline.close()
+        embedder.close()
+    }
+
+    /**
+     * 对齐的两条判据：尺寸必须是 112²，且模板上的 5 个点必须真的来自源图对应关键点。
+     *
+     * 只断言尺寸不够：曾经把 `createBitmap(src, 0, 0, w, h, matrix, true)` 当成"对齐"，
+     * 它返回的是变换后整幅图的包围盒（512×512 的图约 289×289），再缩到 112 后尺寸仍是 112²，
+     * 但内容是整幅画面的缩略图 —— 人脸只占 1/4，特征被背景主导。
+     */
+    @Test
+    fun alignmentProduces112SquareWithLandmarksOnTemplate() {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
         val bitmap = loadFace()
         val pipeline = ModelAssets.buildPipeline(ctx)
         val results = pipeline.analyze(bitmap, emptyList())
         assertTrue(results.isNotEmpty())
 
-        val aligned = FaceAlign.align(bitmap, results.first().landmarks, 112)
+        val landmarks = results.first().landmarks
+        val aligned = FaceAlign.align(bitmap, landmarks, 112)
         assertTrue("对齐结果不应为空", aligned != null)
         assertEquals(112, aligned!!.width)
         assertEquals(112, aligned.height)
 
+        for (i in FaceAlign.dstPoints.indices step 2) {
+            val ax = FaceAlign.dstPoints[i].toInt()
+            val ay = FaceAlign.dstPoints[i + 1].toInt()
+            val sx = landmarks[i].toInt().coerceIn(0, bitmap.width - 1)
+            val sy = landmarks[i + 1].toInt().coerceIn(0, bitmap.height - 1)
+            val a = avgColor(aligned, ax, ay)
+            val s = avgColor(bitmap, sx, sy)
+            val diff = maxOf(abs(a[0] - s[0]), abs(a[1] - s[1]), abs(a[2] - s[2]))
+            Log.i(TAG, "align P${i / 2}: 模板($ax,$ay)=${a.toList()} 源($sx,$sy)=${s.toList()} diff=$diff")
+            assertTrue(
+                "对齐图在模板点($ax,$ay)的颜色 ${a.toList()} 与源图关键点($sx,$sy)的 " +
+                    "${s.toList()} 相差 $diff，说明对齐没有把关键点送到模板位置",
+                diff <= 60,
+            )
+        }
+
         pipeline.close()
+    }
+
+    /** 3×3 邻域均值：对齐是一次重采样，单点会受插值影响，均值更稳。 */
+    private fun avgColor(bitmap: Bitmap, cx: Int, cy: Int): IntArray {
+        var r = 0; var g = 0; var b = 0
+        for (dy in -1..1) {
+            for (dx in -1..1) {
+                val p = bitmap.getPixel(
+                    (cx + dx).coerceIn(0, bitmap.width - 1),
+                    (cy + dy).coerceIn(0, bitmap.height - 1),
+                )
+                r += android.graphics.Color.red(p)
+                g += android.graphics.Color.green(p)
+                b += android.graphics.Color.blue(p)
+            }
+        }
+        return intArrayOf(r / 9, g / 9, b / 9)
     }
 
     @Test

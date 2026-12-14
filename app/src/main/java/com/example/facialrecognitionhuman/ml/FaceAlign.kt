@@ -6,7 +6,6 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
-import kotlin.math.max
 
 /**
  * 人脸对齐与裁剪工具。
@@ -16,8 +15,11 @@ import kotlin.math.max
  */
 object FaceAlign {
 
-    /** ArcFace 112x112 五点模板：左眼、右眼、鼻尖、左嘴角、右嘴角。 */
-    private val dstPoints = floatArrayOf(
+    /**
+     * ArcFace 112x112 五点模板：左眼、右眼、鼻尖、左嘴角、右嘴角。
+     * 公开出来供 `ModelSmokeTest` 断言"对齐后这 5 点确实落在模板位置上"，避免两处各写一份数字。
+     */
+    val dstPoints = floatArrayOf(
         38.2946f, 51.6963f,
         73.5318f, 51.5014f,
         56.0252f, 71.7366f,
@@ -70,24 +72,23 @@ object FaceAlign {
         }
     }
 
-    /** 按 5 点把原图对齐成 112x112。 */
+    /**
+     * 按 5 点把原图对齐成 [outSize]² 的标准人脸。
+     *
+     * 直接在目标画布上用相似变换矩阵绘制源图，超出画布的部分由 Canvas 自动裁掉。
+     *
+     * 不能写成 `createBitmap(src, 0, 0, src.width, src.height, matrix, true)`：
+     * 那个 API 返回的是「变换后源图的包围盒」（512×512 的图约 289×289），
+     * 再缩到 112 得到的是整幅画面的缩略图 —— 人脸只占约 1/4，位置还偏，
+     * 识别特征会被背景主导。自匹配相似度恒为 1.0，所以只断言尺寸的测试发现不了。
+     */
     fun align(src: Bitmap, landmarks: FloatArray, outSize: Int = 112): Bitmap? {
         val matrix = similarityMatrix(landmarks) ?: return null
         return runCatching {
-            Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
-                .let { if (it.width == outSize && it.height == outSize) it else scale(it, outSize) }
+            Bitmap.createBitmap(outSize, outSize, Bitmap.Config.ARGB_8888).also { out ->
+                Canvas(out).drawBitmap(src, matrix, Paint(Paint.FILTER_BITMAP_FLAG))
+            }
         }.getOrNull()
-    }
-
-    fun scale(src: Bitmap, size: Int): Bitmap {
-        val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-        Canvas(out).drawBitmap(
-            src,
-            Rect(0, 0, src.width, src.height),
-            RectF(0f, 0f, size.toFloat(), size.toFloat()),
-            Paint(Paint.FILTER_BITMAP_FLAG),
-        )
-        return out
     }
 
     /**

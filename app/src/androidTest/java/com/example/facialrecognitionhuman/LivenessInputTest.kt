@@ -80,6 +80,24 @@ class LivenessInputTest {
         }
         Log.i(TAG, "crop meanLuma=$meanLuma")
 
+        // ---- 通道序对照：生产路径是 BGR（官方 cv2 通路），RGB 只作反例 ----
+        val prodScore = detector.liveScore(crop, bgr = true)
+        val prodSoft = detector.lastSoftmax.copyOf()
+        val rgbScore = detector.liveScore(crop, bgr = false)
+        val rgbSoft = detector.lastSoftmax.copyOf()
+        Log.i(
+            TAG,
+            "通道序 BGR(生产): score=%.4f softmax=[%.4f, %.4f, %.4f]".format(
+                prodScore, prodSoft[0], prodSoft[1], prodSoft[2]
+            )
+        )
+        Log.i(
+            TAG,
+            "通道序 RGB(反例): score=%.4f softmax=[%.4f, %.4f, %.4f]".format(
+                rgbScore, rgbSoft[0], rgbSoft[1], rgbSoft[2]
+            )
+        )
+
         // 真人裁剪图不能是全黑
         assertTrue("裁剪图平均亮度 $meanLuma，可能根本没画上内容", meanLuma > 10)
 
@@ -87,6 +105,14 @@ class LivenessInputTest {
         assertTrue(
             "黑图和白图输出完全一致，说明输入没有传进模型",
             results[0].second != results[1].second
+        )
+
+        // 钉住 realClassIndex：face.jpg 是数字图，必须在"真人"类上拿不到高分。
+        // 把 realClassIndex 误设成 1（该图在 1 上是 0.87）时这条会立刻失败。
+        assertTrue(
+            "数字人脸图在 realClassIndex=${detector.realClassIndex} 上得到 $prodScore，" +
+                "应远低于活体阈值 0.5 —— 检查类别索引与通道序是否被改动",
+            prodScore < 0.5f
         )
 
         detector.close()

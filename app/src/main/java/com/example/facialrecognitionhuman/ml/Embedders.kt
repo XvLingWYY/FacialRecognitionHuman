@@ -10,8 +10,8 @@ import kotlin.math.sqrt
 /** Bitmap -> NCHW FloatBuffer，供两个小模型共用。 */
 internal object TensorPrep {
     /**
-     * @param bgr true 时按 BGR 排通道。原版 Silent-Face 用 cv2.imread（BGR）直接 ToTensor，
-     *            所以活体模型必须喂 BGR；EdgeFace 训练用的是 RGB。
+     * @param bgr true 时按 BGR 排通道。两个模型的官方实现都用 `cv2.imread` 取图（BGR）
+     *            后直接送网络，通路里没有 RGB 转换，所以生产路径都是 bgr = true。
      */
     fun toNchw(
         bitmap: Bitmap,
@@ -44,8 +44,13 @@ internal object TensorPrep {
 /**
  * EdgeFace 特征提取。
  *
- * 输入 data [1,3,112,112]，输出 fc1 [1,512]（实地解析确认）。
- * 预处理 (x-127.5)/127.5，输出做 L2 归一化后即可直接用余弦相似度比较。
+ * 输入 data [1,3,112,112]，输出 fc1 [1,512]，输出做 L2 归一化后即可用余弦比较。
+ *
+ * 关键：**这个 onnx 图内部已经带了 (x-127.5)/127.5** —— 图首两个节点就是
+ * `Sub(data, 127.5)` 和 `Div(..., 127.5)`。所以外部必须送 0-255 原始像素、BGR 通道序。
+ * 再在外面归一化一次会把所有输入压成近似同一个向量：不同人余弦 0.98、纯色图也是 0.99，
+ * 识别彻底失效 —— 而"自己匹配自己"仍然恒为 1.0，所以自匹配测试发现不了。
+ * 送 0-255 后才有区分度：不同人 0.00~0.18、纯白图 0.11，同一人换背景仍为 1.00。
  *
  * 说明：要求推荐 EdgeFace-XXS，但公开的 XXS 只有 .pt、没有 onnx 权重，
  * 这里用同系列 EdgeFace-S。接口完全一致，换成 XXS 的 onnx 只需替换 assets 文件。
@@ -70,7 +75,8 @@ class EdgeFaceEmbedder(modelPath: String) : AutoCloseable {
     fun embed(aligned: Bitmap): FloatArray? {
         if (aligned.width != size || aligned.height != size) return null
 
-        TensorPrep.toNchw(aligned, buffer, pixels, mean = 127.5f, std = 127.5f)
+        // 0-255 原始像素、BGR：图内已经做过 (x-127.5)/127.5，这里不能再归一化
+        TensorPrep.toNchw(aligned, buffer, pixels, mean = 0f, std = 1f, bgr = true)
         val tensor = OnnxTensor.createTensor(
             env, buffer, longArrayOf(1, 3, size.toLong(), size.toLong())
         )
@@ -107,10 +113,20 @@ class EdgeFaceEmbedder(modelPath: String) : AutoCloseable {
 /**
  * MiniFASNetV2 活体检测。
  *
- * 输入 [batch,3,80,80]，输出 [batch,3] 三分类（实地解析确认）。
- * 类别顺序为 1=真人 / 2=打印攻击 / 3=屏幕重放，取 index 1 的概率作为活体分。
+ * 输入 [batch,3,80,80]，输出 [batch,3] 三分类。
  *
- * 预处理按原版 Silent-Face 的 ToTensor 语义（像素 /255）。
+ * 预处理三项，任何一项改动都要重跑 `LivenessInputTest`：
+ *  - 量级：0-255 原始像素，**不做 /255**。本模型 `conv1.bn.running_var` 均值 = 923.7，
+ *    训练输入就是 0-255 量级；送 0-1 会让三类输出退化成常数（黑图/真人都是 [0,0,0.99]）。
+ *  - 通道序：**BGR**。官方 Silent-Face 用 `cv2.imread` 取图后直接 `ToTensor`，
+ *    整条通路没有 RGB 转换。送 RGB 时真人类分数会整体掉 0.15~0.27
+ *    （同一张真机真人脸：BGR 0.917 / RGB 0.645）。
+ *  - 尺寸：人脸框宽高各外扩 2.7 倍后拉伸到 80×80，见 [FaceAlign.cropSquare]。
+ *
+ * 类别顺序（由本 assets 里的 onnx 实测，ONNX 导出不会改变官方权重的顺序）：
+ *  - index 0：另一类攻击，本实验未单独构造样本
+ *  - index 1：打印攻击 —— 数字人脸图/翻拍照片落在这里（实测 0.87）
+ *  - index 2：真人 —— 真机前摄实测 LIVE 0.98
  */
 class LivenessDetector(modelPath: String) : AutoCloseable {
 
@@ -143,9 +159,10 @@ class LivenessDetector(modelPath: String) : AutoCloseable {
     /**
      * 哪个输出下标代表"真人"。
      *
-     * 真机实测为 2：真人站在前摄前时第 3 项最高（约 0.6~0.9），第 2 项只有个位数。
-     * 注意这与原版 Silent-Face 源码写的 1 不一致 —— 那份权重和这份转出来的 onnx
-     * 类别顺序不同，以真机实测为准。
+     * 固定为 2：真机前摄实测真人脸时第 3 项稳定最高（0.98），而同一模型对数字人脸图
+     * 给的是第 2 项（0.87）—— 两者是不同类别，说明值 2 不是被误判样本带偏的结果。
+     * 换模型文件（换权重或重新导出）必须重跑 `LivenessInputTest` 复核，
+     * 该测试会断言数字人脸图在 realClassIndex 上低于阈值。
      */
     @Volatile
     var realClassIndex: Int = 2
@@ -153,13 +170,15 @@ class LivenessDetector(modelPath: String) : AutoCloseable {
     /**
      * 返回真人概率 0..1；推理失败返回 -1。
      *
-     * 关键：**不做归一化**，直接送 0-255 原始像素，且通道顺序 RGB。
-     * 模型第一层 BN 的 running_var ≈ 923，说明训练输入就是 0-255 量级；
+     * 关键：**不做归一化**，直接送 0-255 原始像素，且通道序为 BGR（与官方 cv2 通路一致）。
+     * 模型第一层 BN 的 running_var 均值 ≈ 923，说明训练输入就是 0-255 量级；
      * 按 [0,1] 送进去会把 BN 输出压成常数，模型只能靠最后的 bias 猜，
      * 结果是任何画面都给同一个答案（实测黑图/白图/真人的 logits 几乎相同）。
+     *
+     * @param bgr 仅供 `LivenessInputTest` 做通道序对照，生产路径保持默认 true。
      */
-    fun liveScore(face80: Bitmap): Float {
-        TensorPrep.toNchw(face80, buffer, pixels, mean = 0f, std = 1f, bgr = false)
+    fun liveScore(face80: Bitmap, bgr: Boolean = true): Float {
+        TensorPrep.toNchw(face80, buffer, pixels, mean = 0f, std = 1f, bgr = bgr)
         val tensor = OnnxTensor.createTensor(
             env, buffer, longArrayOf(1, 3, size.toLong(), size.toLong())
         )
@@ -204,7 +223,7 @@ class LivenessDetector(modelPath: String) : AutoCloseable {
 
     /** 调试用：把送进模型的三个通道采样点打出来，确认张量不是空的。 */
     fun debugTensorSample(face80: Bitmap): FloatArray {
-        TensorPrep.toNchw(face80, buffer, pixels, mean = 0f, std = 1f, bgr = false)
+        TensorPrep.toNchw(face80, buffer, pixels, mean = 0f, std = 1f, bgr = true)
         val plane = size * size
         return floatArrayOf(
             buffer.get(0), buffer.get(plane / 2), buffer.get(plane),
