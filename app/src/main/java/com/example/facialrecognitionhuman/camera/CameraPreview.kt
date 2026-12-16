@@ -46,7 +46,7 @@ fun CameraPreview(
     bufferReuse: () -> Boolean,
     processorProvider: () -> FrameProcessor?,
     templates: () -> List<FaceTemplate>,
-    inferenceThreads: Int = 2,
+    inferenceThreads: Int = 1,
     onFrame: (FrameResult) -> Unit,
 ) {
     val context = LocalContext.current

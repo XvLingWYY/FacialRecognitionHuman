@@ -62,7 +62,7 @@ export JAVA_HOME="D:/Program Files/Android/Android Studio/jbr"
 | 要求 | 代码位置 |
 |---|---|
 | 双进程 + Binder IPC | `ipc/InferenceService.kt`（`android:process=":inference"`）、`ipc/IFaceInference.aidl`、`ipc/InferenceClient.kt` |
-| 线程分工 | `camera/CameraPreview.kt`（`camera-analysis` / `inference-w1`…）；抽屉「资源」里能逐个看到线程名与 CPU 占比 |
+| 线程分工 | `camera/CameraPreview.kt`（`camera-analysis` / `inference-w1`…，默认 1 个推理 worker）；抽屉「资源」里能逐个看到线程名与 CPU 占比 |
 | Semaphore 生产者—消费者 | `core/FramePermits.kt`（按帧计许可，满则丢帧，`finally` 必释放） |
 | 信号量动态状态 | 调试抽屉：许可可用/上限、在途任务、已处理帧、丢帧数 |
 | IPC 请求编号/时间/PID/异常 | `FaceReply.requestId / clientSendMs / serverRecvMs / serverElapsedMs / serverPid / errorCode` |
@@ -208,7 +208,7 @@ adb shell ps -A | grep facialrecognition
    危险之处在于**自匹配仍然恒为 1.0**，只有拿"无关图像"做反例才能发现；
    现在由 `embeddingMustDependOnInput` 钉住（人脸 vs 纯白图必须 < 0.5）。
 3. **双进程逐帧走 JPEG q70**（约 40KB），是为了避开 Binder 1MB 事务上限；整幅 RGBA 是 1.2MB 会抛 `TransactionTooLargeException`。压缩开销计入端到端延迟。
-4. **推理串行化**：`FacePipeline` 内部有锁，线程池配置目前影响的是并行解码/旋转而非并行推理。真正并行需要每线程一份 session（内存 ×N）。这也是「线程数 1/2/4 时 FPS 基本不变」的原因 —— 抽屉「资源」里能看到两个 worker 各占 70~80% CPU 却在抢同一把锁。
+4. **推理已无锁并行**：`FacePipeline` 去掉了 `synchronized`，三个模型类的输入缓冲改为按次借还的 `ScratchPool`（每次调用独占一份局部缓冲，并发互不覆盖），`lastAligned`/`lastEmbeddings`/`lastLargestEmbedding` 等“最近一帧”共享槽位已删除，注册特征与 softmax 都随帧结果（`FrameResult`）返回；`close()` 用 active 计数等在途推理归零后再关 session。ONNX session 共享即可并发 `run`，不需要每线程一份 session。推理线程池默认 **1**（串行基线），调试抽屉可切 2/4 做线程对照；双进程的 `ipc-call` 也改为可扩容线程池，否则请求仍会排成一条队。
 5. **故障演练**中杀掉推理进程后，Android 会因 `BIND_AUTO_CREATE` 立刻重建服务，所以状态条上的"服务已断开"只闪一两帧。
    要看稳定的证据请读抽屉里的**断连次数**（`onServiceDisconnected` / `onBindingDied` 各计一次），它不受重连速度影响。
 6. **限流开关只有 2 帧与 16 帧两档**，16 帧不是"无限流"，只是把排队拉长到能看出延迟上升；放宽时 IPC 超时同步从 2s 调到 8s，否则测到的是超时而不是排队。

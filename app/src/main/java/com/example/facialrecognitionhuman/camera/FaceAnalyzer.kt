@@ -162,13 +162,17 @@ class FaceAnalyzer(
         val inferences = processor.process(rotated, seq, templates(), timing)
         val inferMs = (System.nanoTime() - inferStart) / 1_000_000
 
+        // 随帧结果直接取本帧最大脸的特征与 softmax，不读任何共享的"最近一帧"字段
+        val largest = inferences.maxByOrNull { it.box.width() * it.box.height() }
+        val largestEmbedding = largest?.embedding
+        val largestSoftmax = largest?.livenessSoftmax
+
         val isMirror = mirror()
         val threshold = liveThreshold()
 
         // tracker 与 stabilizer 内部是普通 HashMap / 可变 List，不是线程安全的。
-        // worker 是固定大小线程池、permits 又允许 2 帧同时在途，两帧会同时走到这里
-        // （FacePipeline 内部虽有锁，但跟踪与防抖都在锁外），并发访问会数据错乱。
-        // 这里把这两步串行化；pipeline 本身已串行，所以不额外损失吞吐。
+        // 推理已无锁并行，多个 worker 会同时走到这里（pipeline 并行、跟踪与防抖都在其外），
+        // 并发访问会数据错乱。这里只把这两步（很短的纯内存操作）串行化，不影响推理并行度。
         val hits = synchronized(stateLock) {
             val centers = inferences.map {
                 Offset(it.box.centerX() / rotW, it.box.centerY() / rotH)
@@ -229,6 +233,8 @@ class FaceAnalyzer(
                 permitWaitMs = permitWaitMs,
                 queueWaitMs = queueWaitMs,
                 inferMs = inferMs,
+                largestEmbedding = largestEmbedding,
+                livenessSoftmax = largestSoftmax,
             )
         )
     }

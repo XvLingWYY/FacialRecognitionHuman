@@ -21,9 +21,6 @@ interface IFaceInference {
     /** 主进程模板库变化后推给服务端，embeddings 按 dims 分段拼接。 */
     void updateTemplates(in String[] names, in float[] embeddings, in int[] dims) = 2;
 
-    /** 最近一次推理中最大那张脸的特征向量，注册用。空数组表示没有。 */
-    float[] lastEmbedding() = 3;
-
     /** 服务端进程 PID，状态页要展示。 */
     int serverPid() = 4;
 

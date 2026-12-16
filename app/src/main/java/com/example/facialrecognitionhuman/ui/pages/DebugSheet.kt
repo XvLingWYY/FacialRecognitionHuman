@@ -223,8 +223,8 @@ fun DebugSheet(
             }
             uiCpuMs.let { InfoRow("主线程累计 CPU", "$it ms") }
 
-            // 双进程时线程列表指的是推理进程：主进程只有一个 camera-analysis + UI，
-            // 想看"几个 worker 在抢锁"必须看 :inference 那边。
+            // 双进程时线程列表指的是推理进程：主进程只有 camera-analysis + UI，
+            // 想看几个 worker 并行推理必须看 :inference 那边。
             val showRemoteThreads = dual && remoteCpuThreads.isNotEmpty()
             val shownThreads = if (showRemoteThreads) remoteCpuThreads else cpuThreads
             if (shownThreads.isNotEmpty()) {

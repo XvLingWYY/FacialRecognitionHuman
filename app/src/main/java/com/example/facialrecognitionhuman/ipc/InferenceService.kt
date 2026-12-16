@@ -87,6 +87,9 @@ class InferenceService : Service() {
                 reply.detectMs = timing.detect
                 reply.liveMs = timing.live
                 reply.recognizeMs = timing.recognize
+                // 随本次应答回传面积最大那张脸的特征，注册时直接用这一帧的值
+                val largest = results.maxByOrNull { it.box.width() * it.box.height() }
+                reply.largestEmbedding = largest?.embedding
                 reply.serverElapsedMs = SystemClock.elapsedRealtime() - begin
                 reply
             } catch (t: Throwable) {
@@ -119,9 +122,6 @@ class InferenceService : Service() {
             }
             templates = list
         }
-
-        override fun lastEmbedding(): FloatArray =
-            pipeline.lastLargestEmbedding ?: FloatArray(0)
 
         override fun serverPid(): Int = Process.myPid()
 

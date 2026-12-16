@@ -3,6 +3,8 @@ package com.example.facialrecognitionhuman.ml
 import android.graphics.Bitmap
 import android.graphics.RectF
 import com.example.facialrecognitionhuman.data.model.FaceTemplate
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 
 /** 单张脸的完整推理结果。坐标均为"正向图"像素（未镜像）。 */
@@ -15,6 +17,8 @@ class FaceInference(
     val liveScore: Float,
     val name: String?,
     val similarity: Float,
+    /** 本张脸的活体 softmax 三分类概率（随帧返回，不写共享字段）。 */
+    val livenessSoftmax: FloatArray? = null,
 )
 
 /** 分阶段耗时，单位毫秒。 */
@@ -30,9 +34,12 @@ class StageTiming(
  * 次序依据（答辩要点）：活体放在识别之前。攻击样本不进入识别，既省一次推理，
  * 也避免把攻击画面写进模板库。
  *
- * 线程安全：ORT session 本身可并发 run，但这里的预处理缓冲是共享的，所以在
- * [analyze] 上串行化。线程池规模因此只影响并行解码/旋转，不影响推理本体 ——
- * 「线程数 1/2/4 时 FPS 基本不变」就是这个原因，真正并行需要每线程一份 session（内存 ×N）。
+ * 并发：本类**无锁**，可被多个推理线程真正并行调用。
+ *  - 三个模型对象共享 ONNX session（ORT 的 run 可并发），但每次调用的输入缓冲
+ *    由各模型内部的 ScratchPool 按次借还，互不覆盖；
+ *  - 不再保存 lastAligned / lastEmbeddings / lastLargestEmbedding 这类"最近一帧"
+ *    共享槽位，所有结果都放在返回的 [FaceInference] 里随帧走；
+ *  - close() 用 active 计数等在途推理归零后再关 session，替代原来靠同一把锁做的生命周期保护。
  */
 class FacePipeline(
     private val detector: ScrfdDetector,
@@ -40,11 +47,9 @@ class FacePipeline(
     private val liveness: LivenessDetector,
     private val matchThreshold: Float = 0.45f,
     /** 活体阈值。静态图与真机前摄的分布不同，必须在真机上重新标定。 */
+    @Volatile
     var liveThreshold: Float = 0.5f,
 ) {
-
-    /** 最近一次活体的三类概率，调试抽屉展示。 */
-    val livenessSoftmax: FloatArray get() = liveness.lastSoftmax
 
     /** 真人类别在 softmax 里的下标；第三方 onnx 的类别顺序未必是原版的 1。 */
     val realClassIndex: Int get() = liveness.realClassIndex
@@ -60,113 +65,84 @@ class FacePipeline(
         if (size > 0) detector.inputSize = size
     }
 
-    private val lock = Any()
-
-    /** 最近一次推理的对齐图，注册时直接用，不重新抓帧。 */
-    @Volatile
-    var lastAligned: List<Bitmap> = emptyList()
-        private set
-
-    @Volatile
-    var lastEmbeddings: List<FloatArray?> = emptyList()
-        private set
-
-    /** 最近一帧里面积最大的那张脸的 embedding，注册时取它。 */
-    @Volatile
-    var lastLargestEmbedding: FloatArray? = null
-        private set
+    private val active = AtomicInteger(0)
+    private val closed = AtomicBoolean(false)
 
     fun analyze(
         rotated: Bitmap,
         templates: List<FaceTemplate>,
         timing: StageTiming = StageTiming(),
-    ): List<FaceInference> = synchronized(lock) {
-        val t0 = System.nanoTime()
-        val detections = detector.detect(rotated)
-        timing.detect = (System.nanoTime() - t0) / 1_000_000
-        if (detections.isEmpty()) {
-            lastAligned = emptyList()
-            lastEmbeddings = emptyList()
-            lastLargestEmbedding = null
+    ): List<FaceInference> {
+        if (closed.get()) return emptyList()
+        active.incrementAndGet()
+        if (closed.get()) {
+            active.decrementAndGet()
             return emptyList()
         }
+        try {
+            val t0 = System.nanoTime()
+            val detections = detector.detect(rotated)
+            timing.detect = (System.nanoTime() - t0) / 1_000_000
+            if (detections.isEmpty()) return emptyList()
 
-        val results = ArrayList<FaceInference>(detections.size)
-        val alignedList = ArrayList<Bitmap>(detections.size)
-        val embList = ArrayList<FloatArray?>(detections.size)
+            val results = ArrayList<FaceInference>(detections.size)
 
-        var liveAcc = 0L
-        var recAcc = 0L
+            var liveAcc = 0L
+            var recAcc = 0L
 
-        for (det in detections) {
-            val tl = System.nanoTime()
-            val aligned = FaceAlign.align(rotated, det.landmarks, 112)
-            val crop = FaceAlign.cropSquare(rotated, det.box, expand = 2.7f, outSize = 80)
-            val liveScore = liveness.liveScore(crop)
-            if (crop !== aligned) runCatching { crop.recycle() }
-            liveAcc += (System.nanoTime() - tl) / 1_000_000
+            for (det in detections) {
+                val tl = System.nanoTime()
+                val aligned = FaceAlign.align(rotated, det.landmarks, 112)
+                val crop = FaceAlign.cropSquare(rotated, det.box, expand = 2.7f, outSize = 80)
+                val liveScore = liveness.liveScore(crop)
+                // 同一线程刚算完立刻取本线程的 softmax 快照，随后随这张脸的结果返回
+                val liveSoftmax = liveness.lastSoftmax.copyOf()
+                if (crop !== aligned) runCatching { crop.recycle() }
+                liveAcc += (System.nanoTime() - tl) / 1_000_000
 
-            // 活体与识别解耦：识别始终执行，活体结果只决定"是否显示名字"和"是否允许注册"。
-            // 反过来（活体不过就跳过识别）会让活体一保守就整条链路瘫痪，注册也拿不到特征。
-            val tr = System.nanoTime()
-            val embedding = if (aligned != null) embedder.embed(aligned) else null
+                // 活体与识别解耦：识别始终执行，活体结果只决定"是否显示名字"和"是否允许注册"。
+                // 反过来（活体不过就跳过识别）会让活体一保守就整条链路瘫痪，注册也拿不到特征。
+                val tr = System.nanoTime()
+                val embedding = if (aligned != null) embedder.embed(aligned) else null
 
-            var bestName: String? = null
-            var bestSim = 0f
-            if (embedding != null) {
-                for (t in templates) {
-                    if (t.embedding.isEmpty()) continue
-                    val sim = cosine(embedding, t.embedding)
-                    if (sim > bestSim) {
-                        bestSim = sim
-                        bestName = t.name
+                var bestName: String? = null
+                var bestSim = 0f
+                if (embedding != null) {
+                    for (t in templates) {
+                        if (t.embedding.isEmpty()) continue
+                        val sim = cosine(embedding, t.embedding)
+                        if (sim > bestSim) {
+                            bestSim = sim
+                            bestName = t.name
+                        }
+                    }
+                    if (bestSim < matchThreshold) {
+                        bestName = null
                     }
                 }
-                if (bestSim < matchThreshold) {
-                    bestName = null
-                }
-            }
-            recAcc += (System.nanoTime() - tr) / 1_000_000
+                recAcc += (System.nanoTime() - tr) / 1_000_000
 
-            if (aligned != null) {
-                alignedList.add(aligned)
-            } else {
-                alignedList.add(Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888))
-            }
-            embList.add(embedding)
-
-            results.add(
-                FaceInference(
-                    box = det.box,
-                    landmarks = det.landmarks,
-                    detectScore = det.score,
-                    aligned = aligned,
-                    embedding = embedding,
-                    liveScore = liveScore,
-                    name = bestName,
-                    similarity = bestSim,
+                results.add(
+                    FaceInference(
+                        box = det.box,
+                        landmarks = det.landmarks,
+                        detectScore = det.score,
+                        aligned = aligned,
+                        embedding = embedding,
+                        liveScore = liveScore,
+                        name = bestName,
+                        similarity = bestSim,
+                        livenessSoftmax = liveSoftmax,
+                    )
                 )
-            )
-        }
-
-        timing.live = liveAcc
-        timing.recognize = recAcc
-
-        lastAligned = alignedList
-        lastEmbeddings = embList
-
-        var bestIdx = -1
-        var bestArea = -1f
-        results.forEachIndexed { i, f ->
-            val area = f.box.width() * f.box.height()
-            if (area > bestArea) {
-                bestArea = area
-                bestIdx = i
             }
-        }
-        lastLargestEmbedding = embList.getOrNull(bestIdx)
 
-        results
+            timing.live = liveAcc
+            timing.recognize = recAcc
+            return results
+        } finally {
+            active.decrementAndGet()
+        }
     }
 
     private fun cosine(a: FloatArray, b: List<Float>): Float {
@@ -177,17 +153,16 @@ class FacePipeline(
         return dot
     }
 
-    fun reset() {
-        lastAligned = emptyList()
-        lastEmbeddings = emptyList()
-    }
-
     fun close() {
-        synchronized(lock) {
-            runCatching { detector.close() }
-            runCatching { embedder.close() }
-            runCatching { liveness.close() }
+        if (!closed.compareAndSet(false, true)) return
+        // 等在途推理归零再关 session：否则会关在 native run 中间
+        val deadline = System.currentTimeMillis() + 3000
+        while (active.get() > 0 && System.currentTimeMillis() < deadline) {
+            runCatching { Thread.sleep(5) }
         }
+        runCatching { detector.close() }
+        runCatching { embedder.close() }
+        runCatching { liveness.close() }
     }
 }
 

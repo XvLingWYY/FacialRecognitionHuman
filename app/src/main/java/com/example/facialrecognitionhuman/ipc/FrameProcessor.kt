@@ -20,9 +20,6 @@ interface FrameProcessor {
         templates: List<FaceTemplate>,
         timing: StageTiming,
     ): List<FaceInference>
-
-    /** 最近一帧最大脸的特征向量，注册用。 */
-    fun lastEmbedding(): FloatArray?
 }
 
 class LocalFrameProcessor(private val pipeline: FacePipeline) : FrameProcessor {
@@ -33,8 +30,6 @@ class LocalFrameProcessor(private val pipeline: FacePipeline) : FrameProcessor {
         templates: List<FaceTemplate>,
         timing: StageTiming,
     ): List<FaceInference> = pipeline.analyze(rotated, templates, timing)
-
-    override fun lastEmbedding(): FloatArray? = pipeline.lastLargestEmbedding
 }
 
 /**
@@ -75,24 +70,26 @@ class RemoteFrameProcessor(private val client: InferenceClient) : FrameProcessor
         val h = rotated.height.toFloat().coerceAtLeast(1f)
         // faces / landmarks 在反序列化后都可能是 null（异常路径或版本不匹配），
         // 直接索引会整帧崩掉，这里先过滤掉不完整的回包
-        return (reply.faces ?: emptyArray())
+        val items = (reply.faces ?: emptyArray())
             .filter { it != null && (it.landmarks?.size ?: 0) >= 10 }
-            .map { p ->
-                val lm = p.landmarks!!
-                FaceInference(
-                    box = RectF(p.left * w, p.top * h, p.right * w, p.bottom * h),
-                    landmarks = FloatArray(10) {
-                        if (it % 2 == 0) lm[it] * w else lm[it] * h
-                    },
+        // 特征只回传面积最大那张脸的，与单进程路径的"最大脸"口径一致
+        val largestIdx = items.indices.maxByOrNull {
+            (items[it].right - items[it].left) * (items[it].bottom - items[it].top)
+        } ?: -1
+        return items.mapIndexed { index, p ->
+            val lm = p.landmarks!!
+            FaceInference(
+                box = RectF(p.left * w, p.top * h, p.right * w, p.bottom * h),
+                landmarks = FloatArray(10) {
+                    if (it % 2 == 0) lm[it] * w else lm[it] * h
+                },
                 detectScore = p.detectScore,
                 aligned = null,
-                embedding = null,
+                embedding = if (index == largestIdx) reply.largestEmbedding else null,
                 liveScore = p.liveScore,
                 name = p.name,
                 similarity = p.similarity,
             )
         }
     }
-
-    override fun lastEmbedding(): FloatArray? = client.lastEmbedding()
 }

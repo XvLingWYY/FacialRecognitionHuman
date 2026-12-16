@@ -57,26 +57,40 @@ class ScrfdDetector(modelPath: String) : AutoCloseable {
     private val scoreThreshold = 0.5f
     private val nmsThreshold = 0.4f
 
-    /** 缓冲按最大边长分配，切到 320 时只用前半段，避免每帧重新分配。 */
-    private val maxSize = 640
-    private val inputBuffer = FloatBuffer.allocate(3 * maxSize * maxSize)
-    private val canvasPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    /**
+     * 每次 detect 独占一份的局部缓冲（从 [scratchPool] 借还）。
+     * 多个 worker 并发调用时各拿各的，不共享字段，所以不需要锁。
+     * 缓冲按最大边长分配，切到 320 时只用前半段，避免每帧重新分配。
+     */
+    private class Scratch {
+        val inputBuffer: FloatBuffer = FloatBuffer.allocate(3 * SCRFD_MAX_SIZE * SCRFD_MAX_SIZE)
+        val pixels = IntArray(SCRFD_MAX_SIZE * SCRFD_MAX_SIZE)
+        val canvasPaint = Paint(Paint.FILTER_BITMAP_FLAG)
 
-    private val pixels = IntArray(maxSize * maxSize)
+        /** letterbox 画布随 inputSize 重建；只在切换瞬间发生，不是每帧。 */
+        var letterboxed: Bitmap? = null
+        var letterboxedSize = 0
 
-    /** letterbox 画布随 inputSize 重建；只在切换瞬间发生，不是每帧。 */
-    private var letterboxed: Bitmap? = null
-    private var letterboxedSize = 0
+        fun letterboxFor(size: Int): Bitmap {
+            val current = letterboxed
+            if (current != null && letterboxedSize == size) return current
+            val created = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            letterboxed = created
+            letterboxedSize = size
+            if (current != null && !current.isRecycled) current.recycle()
+            return created
+        }
 
-    @Synchronized
-    private fun canvasFor(size: Int): Bitmap {
-        val current = letterboxed
-        if (current != null && letterboxedSize == size) return current
-        val created = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-        letterboxed = created
-        letterboxedSize = size
-        return created
+        fun release() {
+            letterboxed?.let { if (!it.isRecycled) it.recycle() }
+            letterboxed = null
+        }
     }
+
+    private val scratchPool = ScratchPool(
+        create = { Scratch() },
+        dispose = { it.release() },
+    )
 
     fun detect(rotated: Bitmap): List<Detection> {
         val srcW = rotated.width
@@ -86,6 +100,14 @@ class ScrfdDetector(modelPath: String) : AutoCloseable {
         // 快照一次，避免中途被别的线程切换尺寸导致前后不一致
         val size = inputSize
 
+        // 每次调用独占一份局部缓冲（从池里借还），并发调用互不覆盖，无需加锁
+        return scratchPool.use { scratch -> detectWith(rotated, size, scratch) }
+    }
+
+    private fun detectWith(rotated: Bitmap, size: Int, scratch: Scratch): List<Detection> {
+        val srcW = rotated.width
+        val srcH = rotated.height
+
         // ---- letterbox ----
         val scale = min(size.toFloat() / srcW, size.toFloat() / srcH)
         val drawW = (srcW * scale).toInt().coerceAtLeast(1)
@@ -93,17 +115,19 @@ class ScrfdDetector(modelPath: String) : AutoCloseable {
         val padX = (size - drawW) / 2f
         val padY = (size - drawH) / 2f
 
-        val letterboxBitmap = canvasFor(size)
+        val letterboxBitmap = scratch.letterboxFor(size)
         val canvas = Canvas(letterboxBitmap)
         canvas.drawColor(0xFF000000.toInt())
         canvas.drawBitmap(
             rotated,
             android.graphics.Rect(0, 0, srcW, srcH),
             RectF(padX, padY, padX + drawW, padY + drawH),
-            canvasPaint,
+            scratch.canvasPaint,
         )
 
         // ---- NCHW ----
+        val pixels = scratch.pixels
+        val inputBuffer = scratch.inputBuffer
         letterboxBitmap.getPixels(pixels, 0, size, 0, 0, size, size)
         inputBuffer.rewind()
         val plane = size * size
@@ -266,6 +290,8 @@ class ScrfdDetector(modelPath: String) : AutoCloseable {
 
     override fun close() {
         runCatching { session.close() }
-        letterboxed?.recycle()
+        scratchPool.close()
     }
 }
+
+private const val SCRFD_MAX_SIZE = 640

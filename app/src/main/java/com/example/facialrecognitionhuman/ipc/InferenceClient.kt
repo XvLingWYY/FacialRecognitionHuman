@@ -68,10 +68,19 @@ class InferenceClient(private val context: Context) {
     var lastBackMs by mutableStateOf(0L)
         private set
 
-    /** Binder 是同步调用，没法直接设超时，所以放到可取消的 Future 里等。 */
-    private val callExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
-        Thread(r, "ipc-call")
+    /**
+     * Binder 调用是同步阻塞的，放到线程池里等以支持超时取消。
+     * 用可扩容池而不是单线程：否则双进程下所有请求都排在一条队里，推理线程池再大也并行不起来；
+     * 实际并发度由主进程的推理线程数与 FramePermits 上限约束。命名从 ipc-call-1 起递增，
+     * 便于在调试抽屉的线程列表里区分同名的多个调用线程。
+     */
+    private val callSeq = AtomicLong(0)
+    private val callExecutor = java.util.concurrent.Executors.newCachedThreadPool { r ->
+        Thread(r, "ipc-call-${callSeq.incrementAndGet()}")
     }
+
+    /** 保护 IPC 统计字段：多个 ipc-call 线程会同时完成并写回计数。 */
+    private val statLock = Any()
 
     /**
      * 超时。默认 2s；把在途任务放宽到 16 帧时排队会顶到 2s 以上，
@@ -168,42 +177,49 @@ class InferenceClient(private val context: Context) {
             val doneMs = SystemClock.elapsedRealtime()
             val rtt = doneMs - submitMs
 
-            ipcCalls += 1
-            connected = true
-            ipcLastMs = rtt
-            ipcAvgMs = if (ipcCalls == 1L) rtt else (ipcAvgMs * (ipcCalls - 1) + rtt) / ipcCalls
+            synchronized(statLock) {
+                ipcCalls += 1
+                connected = true
+                ipcLastMs = rtt
+                ipcAvgMs = if (ipcCalls == 1L) rtt else (ipcAvgMs * (ipcCalls - 1) + rtt) / ipcCalls
 
-            val dispatch = dispatchMs.get().takeIf { it > 0L } ?: submitMs
-            val out = (reply.serverRecvMs - dispatch).coerceAtLeast(0L)
-            val server = reply.serverElapsedMs.coerceAtLeast(0L)
-            lastQueueMs = (dispatch - submitMs).coerceAtLeast(0L)
-            lastOutMs = out
-            lastServerMs = server
-            // 回程 = 总耗时 - 已知三段；服务端没回填时间戳时会算偏大，这里不掩饰
-            lastBackMs = (rtt - lastQueueMs - out - server).coerceAtLeast(0L)
+                val dispatch = dispatchMs.get().takeIf { it > 0L } ?: submitMs
+                val out = (reply.serverRecvMs - dispatch).coerceAtLeast(0L)
+                val server = reply.serverElapsedMs.coerceAtLeast(0L)
+                lastQueueMs = (dispatch - submitMs).coerceAtLeast(0L)
+                lastOutMs = out
+                lastServerMs = server
+                // 回程 = 总耗时 - 已知三段；服务端没回填时间戳时会算偏大，这里不掩饰
+                lastBackMs = (rtt - lastQueueMs - out - server).coerceAtLeast(0L)
 
-            if (reply.errorCode != FaceReply.OK) {
-                // 服务端活着但这一帧处理失败：不是 IPC 故障，单独计数，
-                // 否则「没人脸」和「服务崩了」会混成同一个数字
-                remoteErrors += 1
-                lastRemoteError = reply.errorCode
+                if (reply.errorCode != FaceReply.OK) {
+                    // 服务端活着但这一帧处理失败：不是 IPC 故障，单独计数，
+                    // 否则「没人脸」和「服务崩了」会混成同一个数字
+                    remoteErrors += 1
+                    lastRemoteError = reply.errorCode
+                }
             }
             reply
         } catch (t: java.util.concurrent.TimeoutException) {
             // 服务端卡死或进程假死：放弃这一帧，计入超时
             future.cancel(true)
-            ipcTimeouts += 1
-            ipcFailures += 1
+            synchronized(statLock) {
+                ipcTimeouts += 1
+                ipcFailures += 1
+            }
             null
         } catch (t: Throwable) {
             // DeadObjectException / TransactionTooLargeException 都算失败
-            ipcFailures += 1
-            connected = false
+            synchronized(statLock) {
+                ipcFailures += 1
+                connected = false
+            }
             null
         }
     }
 
-    /** 模板变过才推，避免每帧都跨进程传一遍向量。 */
+    /** 模板变过才推，避免每帧都跨进程传一遍向量；并发 worker 会把调用串起来，但只包住 Binder 推送本身。 */
+    @Synchronized
     fun syncTemplates(templates: List<FaceTemplate>) {
         val b = binder ?: return
         val signature = templates.joinToString("|") { "${it.id}:${it.embedding.size}" }
@@ -223,13 +239,6 @@ class InferenceClient(private val context: Context) {
             b.updateTemplates(names, flat, dims)
             lastTemplateSignature = signature
         }
-    }
-
-    fun lastEmbedding(): FloatArray? {
-        val b = binder ?: return null
-        return runCatching {
-            b.lastEmbedding()?.takeIf { it.isNotEmpty() }
-        }.getOrNull()
     }
 
     fun refreshPid() {

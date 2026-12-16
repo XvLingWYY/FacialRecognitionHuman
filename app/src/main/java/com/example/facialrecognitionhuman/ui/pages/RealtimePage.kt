@@ -128,7 +128,8 @@ fun RealtimePage(
             err("活体未通过，拒绝用这张画面注册")
             return
         }
-        val embedding = state.lastEmbedding()
+        // 取本帧结果里面积最大那张脸的 embedding，避免并行推理时读到别的帧
+        val embedding = current.largestEmbedding
         if (embedding == null || embedding.isEmpty()) {
             err("特征提取失败，请正对镜头再试")
             return

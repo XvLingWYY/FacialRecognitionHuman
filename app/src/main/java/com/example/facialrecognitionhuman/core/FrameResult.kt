@@ -44,4 +44,8 @@ data class FrameResult(
     val queueWaitMs: Long = 0,
     /** 推理本体耗时（不含排队与拷贝） */
     val inferMs: Long = 0,
+    /** 本帧面积最大那张脸的特征向量，注册时直接用本帧的值，不取"最近一次"共享槽位 */
+    val largestEmbedding: FloatArray? = null,
+    /** 本帧面积最大那张脸的活体 softmax，调试抽屉展示 */
+    val livenessSoftmax: FloatArray? = null,
 )

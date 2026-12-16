@@ -41,6 +41,12 @@ internal object TensorPrep {
     }
 }
 
+/** 一个模型尺寸对应的一份调用独占缓冲（NCHW 张量 + 取像素数组）。 */
+internal class NchwScratch(size: Int) {
+    val buffer: FloatBuffer = FloatBuffer.allocate(3 * size * size)
+    val pixels: IntArray = IntArray(size * size)
+}
+
 /**
  * EdgeFace 特征提取。
  *
@@ -68,30 +74,32 @@ class EdgeFaceEmbedder(modelPath: String) : AutoCloseable {
     private val inputName: String = session.inputNames.first()
 
     private val size = 112
-    // 同 LivenessDetector：必须堆上 buffer，direct buffer 会被 ORT 读成 0
-    private val buffer: FloatBuffer = FloatBuffer.allocate(3 * size * size)
-    private val pixels = IntArray(size * size)
+    // 同 LivenessDetector：必须堆上 buffer，direct buffer 会被 ORT 读成 0。
+    // 每次调用借一份独占缓冲，多个推理线程并发时不互相覆盖。
+    private val scratchPool = ScratchPool(create = { NchwScratch(size) })
 
     fun embed(aligned: Bitmap): FloatArray? {
         if (aligned.width != size || aligned.height != size) return null
 
-        // 0-255 原始像素、BGR：图内已经做过 (x-127.5)/127.5，这里不能再归一化
-        TensorPrep.toNchw(aligned, buffer, pixels, mean = 0f, std = 1f, bgr = true)
-        val tensor = OnnxTensor.createTensor(
-            env, buffer, longArrayOf(1, 3, size.toLong(), size.toLong())
-        )
-        return try {
-            session.run(mapOf(inputName to tensor)).use { result ->
-                val out = result.get(0) as OnnxTensor
-                val fb = out.floatBuffer
-                val vec = FloatArray(fb.remaining())
-                fb.get(vec)
-                l2Normalize(vec)
+        return scratchPool.use { scratch ->
+            // 0-255 原始像素、BGR：图内已经做过 (x-127.5)/127.5，这里不能再归一化
+            TensorPrep.toNchw(aligned, scratch.buffer, scratch.pixels, mean = 0f, std = 1f, bgr = true)
+            val tensor = OnnxTensor.createTensor(
+                env, scratch.buffer, longArrayOf(1, 3, size.toLong(), size.toLong())
+            )
+            try {
+                session.run(mapOf(inputName to tensor)).use { result ->
+                    val out = result.get(0) as OnnxTensor
+                    val fb = out.floatBuffer
+                    val vec = FloatArray(fb.remaining())
+                    fb.get(vec)
+                    l2Normalize(vec)
+                }
+            } catch (t: Throwable) {
+                null
+            } finally {
+                tensor.close()
             }
-        } catch (t: Throwable) {
-            null
-        } finally {
-            tensor.close()
         }
     }
 
@@ -107,6 +115,7 @@ class EdgeFaceEmbedder(modelPath: String) : AutoCloseable {
 
     override fun close() {
         runCatching { session.close() }
+        scratchPool.close()
     }
 }
 
@@ -145,16 +154,18 @@ class LivenessDetector(modelPath: String) : AutoCloseable {
     private val size = 80
     // 必须是堆上 FloatBuffer：ORT 1.20 的 createTensor(env, FloatBuffer, shape)
     // 对 allocateDirect 的 buffer 读不到内容，会把全 0 送进模型（实测踩过）。
-    private val buffer: FloatBuffer = FloatBuffer.allocate(3 * size * size)
-    private val pixels = IntArray(size * size)
+    // 每次调用借一份独占缓冲，多个推理线程并发时不互相覆盖。
+    private val scratchPool = ScratchPool(create = { NchwScratch(size) })
 
     @Volatile
     private var debugPrints = 5
 
-    /** 最近一次的 softmax 三类概率，调试抽屉里展示，方便真机标定阈值。 */
-    @Volatile
-    var lastSoftmax: FloatArray = FloatArray(3)
-        private set
+    /**
+     * 最近一次（本线程）的 softmax 三类概率，按线程隔离：
+     * 推理线程读到的就是它自己刚算出来的那一次，调试和标定才不会串帧。
+     */
+    private val softmaxLocal = ThreadLocal.withInitial { FloatArray(3) }
+    val lastSoftmax: FloatArray get() = softmaxLocal.get()!!
 
     /**
      * 哪个输出下标代表"真人"。
@@ -177,41 +188,47 @@ class LivenessDetector(modelPath: String) : AutoCloseable {
      *
      * @param bgr 仅供 `LivenessInputTest` 做通道序对照，生产路径保持默认 true。
      */
-    fun liveScore(face80: Bitmap, bgr: Boolean = true): Float {
-        TensorPrep.toNchw(face80, buffer, pixels, mean = 0f, std = 1f, bgr = bgr)
+    fun liveScore(face80: Bitmap, bgr: Boolean = true): Float = scratchPool.use { scratch ->
+        TensorPrep.toNchw(face80, scratch.buffer, scratch.pixels, mean = 0f, std = 1f, bgr = bgr)
         val tensor = OnnxTensor.createTensor(
-            env, buffer, longArrayOf(1, 3, size.toLong(), size.toLong())
+            env, scratch.buffer, longArrayOf(1, 3, size.toLong(), size.toLong())
         )
-        return try {
+        try {
             session.run(mapOf(inputName to tensor)).use { result ->
                 val out = result.get(0) as OnnxTensor
                 val fb = out.floatBuffer
                 val logits = FloatArray(fb.remaining())
                 fb.get(logits)
-                if (logits.size < 3) return -1f
-                // softmax
-                var maxV = logits[0]
-                for (v in logits) if (v > maxV) maxV = v
-                var sum = 0f
-                for (i in logits.indices) {
-                    logits[i] = kotlin.math.exp(logits[i] - maxV)
-                    sum += logits[i]
-                }
-                if (sum <= 0f) -1f else {
-                    lastSoftmax = floatArrayOf(
-                        logits[0] / sum, logits[1] / sum, logits[2] / sum
-                    )
-                    if (debugPrints > 0) {
-                        debugPrints--
-                        android.util.Log.i(
-                            "LivenessDetector",
-                            "softmax=[%.4f, %.4f, %.4f] realIndex=$realClassIndex".format(
-                                logits[0] / sum, logits[1] / sum, logits[2] / sum
-                            )
-                        )
+                if (logits.size < 3) {
+                    -1f
+                } else {
+                    // softmax
+                    var maxV = logits[0]
+                    for (v in logits) if (v > maxV) maxV = v
+                    var sum = 0f
+                    for (i in logits.indices) {
+                        logits[i] = kotlin.math.exp(logits[i] - maxV)
+                        sum += logits[i]
                     }
-                    val idx = realClassIndex.coerceIn(0, 2)
-                    logits[idx] / sum
+                    if (sum <= 0f) {
+                        -1f
+                    } else {
+                        val sm = lastSoftmax
+                        sm[0] = logits[0] / sum
+                        sm[1] = logits[1] / sum
+                        sm[2] = logits[2] / sum
+                        if (debugPrints > 0) {
+                            debugPrints--
+                            android.util.Log.i(
+                                "LivenessDetector",
+                                "softmax=[%.4f, %.4f, %.4f] realIndex=$realClassIndex".format(
+                                    sm[0], sm[1], sm[2]
+                                )
+                            )
+                        }
+                        val idx = realClassIndex.coerceIn(0, 2)
+                        logits[idx] / sum
+                    }
                 }
             }
         } catch (t: Throwable) {
@@ -222,16 +239,17 @@ class LivenessDetector(modelPath: String) : AutoCloseable {
     }
 
     /** 调试用：把送进模型的三个通道采样点打出来，确认张量不是空的。 */
-    fun debugTensorSample(face80: Bitmap): FloatArray {
-        TensorPrep.toNchw(face80, buffer, pixels, mean = 0f, std = 1f, bgr = true)
+    fun debugTensorSample(face80: Bitmap): FloatArray = scratchPool.use { scratch ->
+        TensorPrep.toNchw(face80, scratch.buffer, scratch.pixels, mean = 0f, std = 1f, bgr = true)
         val plane = size * size
-        return floatArrayOf(
-            buffer.get(0), buffer.get(plane / 2), buffer.get(plane),
-            buffer.get(plane * 2), buffer.get(plane * 2 + plane / 2),
+        floatArrayOf(
+            scratch.buffer.get(0), scratch.buffer.get(plane / 2), scratch.buffer.get(plane),
+            scratch.buffer.get(plane * 2), scratch.buffer.get(plane * 2 + plane / 2),
         )
     }
 
     override fun close() {
         runCatching { session.close() }
+        scratchPool.close()
     }
 }

@@ -108,15 +108,16 @@ class FaceViewModel(application: Application) : AndroidViewModel(application) {
         bufferReuse = enabled
     }
 
-    var inferenceThreads by mutableStateOf(2)
+    /** 推理线程池大小：默认 1（串行基线），可在调试抽屉切 2 / 4 做线程对照。 */
+    var inferenceThreads by mutableStateOf(1)
         private set
 
     /** 活体判定阈值。静态图与真机前摄分布不同，真机上要重新标定。 */
     var liveThreshold by mutableStateOf(0.5f)
         private set
 
-    /** 最近一次活体 softmax 三概率（真人/打印/重放），仅单进程路径有值。 */
-    val livenessSoftmax: FloatArray? get() = pipeline?.livenessSoftmax
+    /** 最近一帧最大脸的活体 softmax 三概率，调试抽屉展示（来自帧结果，无共享槽位）。 */
+    val livenessSoftmax: FloatArray? get() = frame.value?.livenessSoftmax
 
     var serviceState by mutableStateOf(ServiceState())
         private set
@@ -176,9 +177,7 @@ class FaceViewModel(application: Application) : AndroidViewModel(application) {
         CoroutineScope(Dispatchers.Main).launch { loadModels() }
     }
 
-    /** 注册用的特征向量：单进程取 pipeline，双进程问服务端。 */
-    fun lastEmbedding(): FloatArray? =
-        processorProvider()?.lastEmbedding()
+    /** 注册用的特征向量已随帧结果返回（FrameResult.largestEmbedding），不再单独查询。 */
 
     fun onFrame(result: FrameResult) {
         _frame.value = result

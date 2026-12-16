@@ -32,6 +32,8 @@ public class FaceReply implements Parcelable {
     public long liveMs;
     public long recognizeMs;
     public FaceParcel[] faces = new FaceParcel[0];
+    /** 本帧面积最大那张脸的 512 维特征（注册用），随应答一起回传，避免"最近一次"串帧。 */
+    public float[] largestEmbedding;
 
     public FaceReply() {
     }
@@ -49,6 +51,7 @@ public class FaceReply implements Parcelable {
         recognizeMs = in.readLong();
         faces = in.createTypedArray(FaceParcel.CREATOR);
         if (faces == null) faces = new FaceParcel[0];
+        largestEmbedding = in.createFloatArray();
     }
 
     public static final Creator<FaceReply> CREATOR = new Creator<FaceReply>() {
@@ -76,6 +79,7 @@ public class FaceReply implements Parcelable {
         dest.writeLong(liveMs);
         dest.writeLong(recognizeMs);
         dest.writeTypedArray(faces, flags);
+        dest.writeFloatArray(largestEmbedding);
     }
 
     @Override
