@@ -1,5 +1,6 @@
 package com.example.facialrecognitionhuman.ui.pages
 
+import android.content.res.Configuration
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Face
@@ -15,6 +16,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
@@ -89,6 +91,14 @@ fun MainCompose() {
         DebugSheet(state = state, onDismiss = { showDebug = false })
     }
 }
+
+/**
+ * 横屏判定。两个页面横屏时都改为左右分栏，竖屏保持上下堆叠。
+ * 以系统 configuration 的 orientation 为准，与 PreviewView / Activity 的旋转口径一致。
+ */
+@Composable
+internal fun isLandscapeLayout(): Boolean =
+    LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
 /**
  * tab 式跳转：回退到起始目的地并保存它的状态，同一目的不重复入栈。

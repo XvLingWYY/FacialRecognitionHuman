@@ -1,6 +1,5 @@
 package com.example.facialrecognitionhuman.ui.pages
 
-import android.content.res.Configuration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -8,11 +7,14 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -30,23 +32,27 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.facialrecognitionhuman.camera.CameraPreview
+import com.example.facialrecognitionhuman.core.FrameResult
 import com.example.facialrecognitionhuman.core.MetricsSnapshot
 import com.example.facialrecognitionhuman.data.model.FaceTemplate
-import com.example.facialrecognitionhuman.viewmodel.FaceViewModel
 import com.example.facialrecognitionhuman.ui.FaceOverlay
+import com.example.facialrecognitionhuman.viewmodel.FaceViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
  * 实时页：预览 + 框内标签 + 运行指标条 + 注册输入。
  * 指标条点击可拉起调试抽屉（进程/线程/信号量明细和实验开关）。
+ *
+ * 竖屏：预览在上（weight 撑满剩余高度），指标条、注册区、提示依次在下。
+ * 横屏：左右分栏，预览占左栏，指标条与注册区挪到右栏可滚动面板，
+ *       底部控件不再和预览抢高度，隐私提示也重新显示。
  */
 @Composable
 fun RealtimePage(
@@ -56,11 +62,9 @@ fun RealtimePage(
 ) {
     val frame by state.frame.collectAsState()
     val scope = rememberCoroutineScope()
-    val pipeline = state.pipeline
     val dual = state.dualProcess
     val client = state.client
-    // 横屏时高度不够，底部控件必须压缩，否则预览被挤成一条
-    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val isLandscape = isLandscapeLayout()
 
     var snapshot by remember { mutableStateOf(MetricsSnapshot()) }
     var permitsAvailable by remember { mutableStateOf(0) }
@@ -144,80 +148,175 @@ fun RealtimePage(
         }
     }
 
-    Column(modifier = modifier.fillMaxSize()) {
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .background(Color.Black),
-        ) {
-            if (pipeline != null || dual) {
-                CameraPreview(
-                    modifier = Modifier.fillMaxSize(),
-                    permits = state.permits,
-                    metrics = state.metrics,
-                    mirrorEnabled = state.mirrorEnabled,
-                    liveThreshold = { state.liveThreshold },
-                    bufferReuse = { state.bufferReuse },
-                    processorProvider = state.processorProvider,
-                    templates = state.templatesProvider,
-                    inferenceThreads = state.inferenceThreads,
-                    onFrame = state::onFrame,
-                )
-                FaceOverlay(
-                    frame = frame,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } else {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        if (state.modelError == null) {
-                            CircularProgressIndicator(Modifier.padding(bottom = 12.dp))
-                            Text("正在加载三个模型…", fontSize = 13.sp, color = Color.White)
-                        } else {
-                            Text(
-                                "模型加载失败",
-                                fontSize = 15.sp,
-                                color = MaterialTheme.colorScheme.error,
-                            )
-                            Text(
-                                state.modelError ?: "",
-                                fontSize = 12.sp,
-                                textAlign = TextAlign.Center,
-                                color = Color.White.copy(alpha = 0.7f),
-                                modifier = Modifier.padding(horizontal = 32.dp, vertical = 8.dp),
-                            )
-                            Text(
-                                "请确认 assets/models 下有 scrfd_500m.onnx / edgeface_s.onnx / minifasnet_v2.onnx",
-                                fontSize = 11.sp,
-                                textAlign = TextAlign.Center,
-                                color = Color.White.copy(alpha = 0.5f),
-                                modifier = Modifier.padding(horizontal = 32.dp),
-                            )
-                        }
+    val serviceMode = if (dual) "双进程" else "单进程"
+    val servicePid = if (dual) (client?.serverPid ?: 0) else android.os.Process.myPid()
+    val serviceConnected = !dual || (client?.connected == true)
+    val modelReady = state.serviceState.modelReady || dual
+
+    if (isLandscape) {
+        Row(modifier = modifier.fillMaxSize()) {
+            CameraStage(
+                state = state,
+                frame = frame,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight(),
+            )
+            RealtimeControls(
+                snapshot = snapshot,
+                permitsAvailable = permitsAvailable,
+                permitLimit = state.permits.limit,
+                inFlight = inFlight,
+                dropped = dropped,
+                processed = processed,
+                serviceMode = serviceMode,
+                servicePid = servicePid,
+                serviceConnected = serviceConnected,
+                modelReady = modelReady,
+                hint = hint,
+                hintIsError = hintIsError,
+                nameInput = nameInput,
+                onNameChange = { nameInput = it },
+                onRegister = { register() },
+                onOpenDebug = onOpenDebug,
+                modifier = Modifier
+                    .weight(0.55f)
+                    .fillMaxHeight()
+                    // 横屏高度有限，输入法弹起时右栏可滚动，注册按钮不会被裁掉
+                    .verticalScroll(rememberScrollState()),
+            )
+        }
+    } else {
+        Column(modifier = modifier.fillMaxSize()) {
+            CameraStage(
+                state = state,
+                frame = frame,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            )
+            RealtimeControls(
+                snapshot = snapshot,
+                permitsAvailable = permitsAvailable,
+                permitLimit = state.permits.limit,
+                inFlight = inFlight,
+                dropped = dropped,
+                processed = processed,
+                serviceMode = serviceMode,
+                servicePid = servicePid,
+                serviceConnected = serviceConnected,
+                modelReady = modelReady,
+                hint = hint,
+                hintIsError = hintIsError,
+                nameInput = nameInput,
+                onNameChange = { nameInput = it },
+                onRegister = { register() },
+                onOpenDebug = onOpenDebug,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    }
+}
+
+/** 相机画面区域：预览 + 叠加层，或模型加载/错误占位。 */
+@Composable
+private fun CameraStage(
+    state: FaceViewModel,
+    frame: FrameResult?,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier.background(Color.Black),
+    ) {
+        if (state.pipeline != null || state.dualProcess) {
+            CameraPreview(
+                modifier = Modifier.fillMaxSize(),
+                permits = state.permits,
+                metrics = state.metrics,
+                mirrorEnabled = state.mirrorEnabled,
+                liveThreshold = { state.liveThreshold },
+                bufferReuse = { state.bufferReuse },
+                processorProvider = state.processorProvider,
+                templates = state.templatesProvider,
+                inferenceThreads = state.inferenceThreads,
+                onFrame = state::onFrame,
+            )
+            FaceOverlay(
+                frame = frame,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    if (state.modelError == null) {
+                        CircularProgressIndicator(Modifier.padding(bottom = 12.dp))
+                        Text("正在加载三个模型…", fontSize = 13.sp, color = Color.White)
+                    } else {
+                        Text(
+                            "模型加载失败",
+                            fontSize = 15.sp,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        Text(
+                            state.modelError ?: "",
+                            fontSize = 12.sp,
+                            textAlign = TextAlign.Center,
+                            color = Color.White.copy(alpha = 0.7f),
+                            modifier = Modifier.padding(horizontal = 32.dp, vertical = 8.dp),
+                        )
+                        Text(
+                            "请确认 assets/models 下有 scrfd_500m.onnx / edgeface_s.onnx / minifasnet_v2.onnx",
+                            fontSize = 11.sp,
+                            textAlign = TextAlign.Center,
+                            color = Color.White.copy(alpha = 0.5f),
+                            modifier = Modifier.padding(horizontal = 32.dp),
+                        )
                     }
                 }
             }
         }
+    }
+}
 
+/** 指标条 + 提示 + 注册输入 + 隐私说明。竖屏在预览下方，横屏在右栏。 */
+@Composable
+private fun RealtimeControls(
+    snapshot: MetricsSnapshot,
+    permitsAvailable: Int,
+    permitLimit: Int,
+    inFlight: Int,
+    dropped: Long,
+    processed: Long,
+    serviceMode: String,
+    servicePid: Int,
+    serviceConnected: Boolean,
+    modelReady: Boolean,
+    hint: String?,
+    hintIsError: Boolean,
+    nameInput: String,
+    onNameChange: (String) -> Unit,
+    onRegister: () -> Unit,
+    onOpenDebug: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier = modifier) {
         StatusPanel(
             snapshot = snapshot,
             permitsAvailable = permitsAvailable,
-            permitLimit = state.permits.limit,
+            permitLimit = permitLimit,
             inFlight = inFlight,
             dropped = dropped,
             processed = processed,
-            serviceMode = if (dual) "双进程" else "单进程",
-            servicePid = if (dual) (client?.serverPid ?: 0) else android.os.Process.myPid(),
-            serviceConnected = !dual || (client?.connected == true),
-            modelReady = state.serviceState.modelReady || dual,
+            serviceMode = serviceMode,
+            servicePid = servicePid,
+            serviceConnected = serviceConnected,
+            modelReady = modelReady,
             onOpenDebug = onOpenDebug,
-            compact = isLandscape,
         )
 
         if (hint != null) {
             Text(
-                text = hint.orEmpty(),
+                text = hint,
                 color = if (hintIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
                 fontSize = 12.sp,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
@@ -233,25 +332,24 @@ fun RealtimePage(
         ) {
             OutlinedTextField(
                 value = nameInput,
-                onValueChange = { nameInput = it },
+                onValueChange = onNameChange,
                 singleLine = true,
                 placeholder = { Text("输入名字", fontSize = 13.sp) },
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                 modifier = Modifier.weight(1f),
             )
-            Button(onClick = { register() }) { Text("注册") }
+            Button(onClick = onRegister) { Text("注册") }
         }
 
-        if (!isLandscape) {
-            Text(
-                text = "注册的人脸特征只保存在本机，不上传；请仅录入本人或已获授权的人脸。",
-                fontSize = 10.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 4.dp),
-            )
-        }
+        Text(
+            text = "注册的人脸特征只保存在本机，不上传；请仅录入本人或已获授权的人脸。",
+            fontSize = 10.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 4.dp),
+        )
 
-        Spacer(Modifier.height(4.dp))    }
+        Spacer(Modifier.height(4.dp))
+    }
 }
 
 /**
@@ -271,13 +369,12 @@ private fun StatusPanel(
     serviceConnected: Boolean,
     modelReady: Boolean,
     onOpenDebug: () -> Unit,
-    compact: Boolean = false,
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(MaterialTheme.colorScheme.surfaceVariant)
-            .padding(horizontal = 12.dp, vertical = if (compact) 3.dp else 6.dp),
+            .padding(horizontal = 12.dp, vertical = 6.dp),
     ) {
         Text(
             text = "FPS %.1f · 端到端 %dms · 丢帧 %d · 已处理 %d"
@@ -286,14 +383,12 @@ private fun StatusPanel(
             fontWeight = FontWeight.Medium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        if (!compact) {
-            Text(
-                text = "检测 %d · 活体 %d · 识别 %d ms · 脸数 %d"
-                    .format(snapshot.detectMs, snapshot.livenessMs, snapshot.recognizeMs, snapshot.faceCount),
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
+        Text(
+            text = "检测 %d · 活体 %d · 识别 %d ms · 脸数 %d"
+                .format(snapshot.detectMs, snapshot.livenessMs, snapshot.recognizeMs, snapshot.faceCount),
+            fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 text = "$serviceMode · pid $servicePid · 在途 $inFlight/$permitLimit · 许可 $permitsAvailable · " +
